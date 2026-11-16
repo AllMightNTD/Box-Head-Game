@@ -128,6 +128,149 @@ class Player {
     this.revivingTarget = null;
     this.reviveProgress = 0;
     this.reviveDuration = 2.0;
+
+    // Run-based Economy and Upgrade System (P0 Foundation)
+    this.coins = 0;
+    this.run = {
+      levels: {},
+      purchasesThisWave: {}
+    };
+    this.flags = {
+      manaShield: false
+    };
+    this.isWaveReady = false;
+    this.tookDamageThisWave = false;
+    this.speedMultiplier = 1.0;
+    this.magnetRadius = 60;
+    this.damageReduction = 0;
+    this.hpRegenRate = 0;
+    this.waveKills = 0;
+    this.waveDamage = 0;
+    this.reviveCount = 0;
+    this.teamArmorActive = false;
+  }
+
+  /**
+   * Recalculates stats based on base class config and active shop upgrade levels.
+   */
+  recalcStats() {
+    const cConf = CLASS_CONFIGS[this.character] || CLASS_CONFIGS.HUMAN;
+    const levels = (this.run && this.run.levels) ? this.run.levels : {};
+
+    // 1. Max HP
+    const baseHp = cConf.maxHp;
+    const bonusHp = (levels.maxHp || 0) * 10;
+    const oldMaxHp = this.maxHp;
+    this.maxHp = baseHp + bonusHp;
+    if (this.maxHp > oldMaxHp && this.hp > 0) {
+      this.hp += (this.maxHp - oldMaxHp);
+    }
+
+    // 2. Speed
+    const speedBonusPct = (levels.runSpeed || 0) * 0.06;
+    this.speedMultiplier = 1.0 + speedBonusPct;
+    this.speed = (cConf.speed || 200) * this.speedMultiplier;
+
+    // 3. Magnet radius
+    const magnetBonusPct = (levels.coinMagnet || 0) * 0.20;
+    this.magnetRadius = 60 * (1.0 + magnetBonusPct);
+
+    // 4. Damage reduction
+    this.damageReduction = (levels.dmgReduction || 0) * 0.04;
+    if (this.teamArmorActive) {
+      this.damageReduction = Math.min(0.60, this.damageReduction + 0.05);
+    }
+
+    // 5. HP regen
+    this.hpRegenRate = (levels.hpRegen || 0) * 0.5;
+
+    // 6. Ult Charge Rate
+    this.ultChargeRateBonus = 1 + (levels.ultChargeRate || 0) * 0.10;
+
+    // 7. Human specific
+    if (this.character === 'HUMAN') {
+      const ammoBonusPct = (levels.ammoCapacity || 0) * 0.20;
+      if (this.weapons) {
+        for (const [wKey, wObj] of Object.entries(this.weapons)) {
+          const baseMax = WEAPONS[wKey]?.maxAmmo || 100;
+          wObj.maxAmmo = Math.round(baseMax * (1 + ammoBonusPct));
+        }
+      }
+      this.swapSpeedMultiplier = Math.max(0.2, 1 - (levels.swapSpeed || 0) * 0.10);
+    }
+
+    // 8. Warrior specific
+    if (this.character === 'WARRIOR') {
+      const baseArmor = cConf.maxArmor || 75;
+      const bonusArmor = (levels.maxArmor || 0) * 10;
+      this.maxArmor = baseArmor + bonusArmor;
+      this.armor = Math.min(this.maxArmor, Math.max(this.armor || 0, baseArmor));
+      this.lifestealPct = (levels.lifesteal || 0) * 0.02;
+      this.thornsPct = (levels.thorns || 0) * 0.10;
+      this.meleeDmgMultiplier = 1 + (levels.swordDmg || 0) * 0.12;
+      this.meleeSpeedMultiplier = 1 + (levels.swordSpeed || 0) * 0.08;
+      this.meleeRangeBonus = 1 + (levels.swordRange || 0) * 0.06;
+      this.shieldBlockBonus = (levels.shieldBlock || 0) * 0.15;
+      this.parryWindowBonus = (levels.parryWindow || 0) * 0.05;
+      this.hasTaunt = Boolean(levels.taunt);
+    }
+
+    // 9. Mage specific
+    if (this.character === 'MAGE') {
+      const baseMana = cConf.maxMana || 100;
+      const bonusMana = (levels.maxMana || 0) * 10;
+      this.maxMana = baseMana + bonusMana;
+      this.mana = Math.min(this.maxMana, Math.max(this.mana || 0, baseMana));
+      this.manaRegen = (MAGE_MANA_CONFIG.REGEN_PER_SEC || 5) + (levels.manaRegen || 0) * 0.5;
+      this.manaCostReduction = (levels.manaSave || 0) * 0.05;
+      this.manaOnKill = (levels.manaOnKill || 0) * 2;
+      this.spellDmgMultiplier = 1 + (levels.spellDmg || 0) * 0.12;
+      this.spellCooldownReduction = (levels.spellCd || 0) * 0.06;
+      this.spellAoeMultiplier = 1 + (levels.spellAoe || 0) * 0.08;
+      this.manaShieldEfficiency = 0.30 + (levels.manaShieldEff || 0) * 0.05;
+    }
+
+    // 10. Co-op Fast Revive
+    const fastReviveLv = levels.fastRevive || 0;
+    this.reviveDuration = Math.max(0.5, 2.0 - fastReviveLv * 0.35);
+  }
+
+  /**
+   * Calculates scaled weapon damage accounting for shop upgrades.
+   * @param {string} weaponId
+   * @param {number} baseDamage
+   * @returns {number}
+   */
+  getWeaponDamage(weaponId, baseDamage) {
+    if (!weaponId || typeof baseDamage !== 'number') return baseDamage || 0;
+    const levels = (this.run && this.run.levels) ? this.run.levels : {};
+    let mult = 1.0;
+    if (weaponId === 'PISTOL') mult = 1 + (levels.pistolDmg || 0) * 0.12;
+    else if (weaponId === 'UZI') mult = 1 + (levels.uziDmg || 0) * 0.12;
+    else if (weaponId === 'SHOTGUN') mult = 1 + (levels.shotgunDmg || 0) * 0.12;
+    else if (weaponId === 'ROCKET') mult = 1 + (levels.rocketDmg || 0) * 0.12;
+    else if (weaponId === 'RAILGUN') mult = 1 + (levels.railgunDmg || 0) * 0.12;
+    return Math.round(baseDamage * mult);
+  }
+
+  /**
+   * Calculates scaled weapon fire delay accounting for shop upgrades and buffs.
+   * @param {string} weaponId
+   * @param {number} baseFireDelay
+   * @returns {number}
+   */
+  getWeaponFireDelay(weaponId, baseFireDelay) {
+    if (!weaponId || typeof baseFireDelay !== 'number') return baseFireDelay || 0;
+    const levels = (this.run && this.run.levels) ? this.run.levels : {};
+    let mult = 1.0;
+    if (weaponId === 'PISTOL') mult = Math.max(0.2, 1 - (levels.pistolFireRate || 0) * 0.08);
+    else if (weaponId === 'UZI') mult = Math.max(0.2, 1 - (levels.uziFireRate || 0) * 0.08);
+    else if (weaponId === 'SHOTGUN') mult = Math.max(0.2, 1 - (levels.shotgunFireRate || 0) * 0.08);
+
+    if (this.adrenalineTimer > 0) {
+      mult *= 0.7;
+    }
+    return baseFireDelay * mult;
   }
 
   /**
@@ -332,11 +475,17 @@ class Player {
     if (this.warriorState.avatarTimer > 0) {
       mult *= WARRIOR_SKILLS.AVATAR_OF_WAR.attackSpeedMultiplier;
     }
+    if (this.meleeSpeedMultiplier) {
+      mult *= this.meleeSpeedMultiplier;
+    }
+    if (this.adrenalineTimer > 0) {
+      mult *= 1.3;
+    }
     return mult;
   }
 
   /**
-   * Returns Warrior damage multiplier from Avatar of War and War Cry buff.
+   * Returns Warrior damage multiplier from Avatar of War, War Cry buff, and shop upgrades.
    * @returns {number}
    */
   getWarriorDamageMultiplier() {
@@ -344,10 +493,15 @@ class Player {
     if (this.character === 'WARRIOR' && this.warriorState) {
       if (this.warriorState.avatarTimer > 0) {
         mult *= WARRIOR_SKILLS.AVATAR_OF_WAR.damageMultiplier;
+        const sizeBonus = (this.run?.levels?.warriorUltSize || 0) * 0.08;
+        mult *= (1 + sizeBonus);
       }
     }
     if (this.hasWarCryBuff) {
       mult *= (1 + WARRIOR_SKILLS.WAR_CRY.allyDamageBonus);
+    }
+    if (this.meleeDmgMultiplier) {
+      mult *= this.meleeDmgMultiplier;
     }
     return mult;
   }
@@ -408,6 +562,10 @@ class Player {
     }
 
     const sanctuaryMult = this.hasSanctuaryBuff ? MAGE_SKILLS.SANCTUARY_HEAL.cooldownSpeedMultiplier : 1.0;
+
+    if (this.adrenalineTimer > 0) {
+      this.adrenalineTimer = Math.max(0, this.adrenalineTimer - dt);
+    }
 
     // Warrior-specific timer updates and passive ult regen
     if (this.character === 'WARRIOR' && this.warriorState) {
@@ -631,7 +789,8 @@ class Player {
     if (this.isDead || this.isDowned || typeof amount !== 'number' || amount <= 0) {
       return this.ultCharge;
     }
-    this.ultCharge = Math.min(this.ultMaxCharge, Number((this.ultCharge + amount).toFixed(2)));
+    const rateMult = this.ultChargeRateBonus || 1.0;
+    this.ultCharge = Math.min(this.ultMaxCharge, Number((this.ultCharge + amount * rateMult).toFixed(2)));
     return this.ultCharge;
   }
 
@@ -652,6 +811,7 @@ class Player {
       this.addUltCharge(ULT_CHARGE_CONFIG.KILL_BASE * comboMult);
     }
     this.kills += 1;
+    this.waveKills = (this.waveKills || 0) + 1;
     this.score += points * this.combo;
     this.combo += 1;
     if (this.combo > this.maxCombo) {
@@ -771,12 +931,23 @@ class Player {
         WARRIOR_SKILLS.JUGGERNAUT_STANCE.frontalArcHalfRad
       );
       if (isFrontal) {
-        reduction += WARRIOR_SKILLS.JUGGERNAUT_STANCE.frontalReduction;
+        reduction += WARRIOR_SKILLS.JUGGERNAUT_STANCE.frontalReduction + (this.shieldBlockBonus || 0);
       }
+    }
+    if (this.damageReduction > 0) {
+      reduction += this.damageReduction;
     }
 
     reduction = Math.min(0.9, Math.max(0, reduction));
     let finalAmount = Math.max(1, Math.round(amount * (1 - reduction)));
+
+    // Passive Mana Shield from shop (Mage perk: absorbs 30%-50% of incoming damage before other shields)
+    if (this.flags && this.flags.manaShield && this.mana > 0 && finalAmount > 0) {
+      const shieldRatio = this.manaShieldEfficiency || 0.30;
+      const passiveManaAbsorb = Math.min(this.mana, Math.round(finalAmount * shieldRatio));
+      this.mana = Number((this.mana - passiveManaAbsorb).toFixed(2));
+      finalAmount = Math.max(0, finalAmount - passiveManaAbsorb);
+    }
 
     // 3. Mana Shield Absorption (Mage: 1 damage = 1 Mana, absorbs 100% until Mana depleted)
     let absorbedMana = 0;
@@ -799,6 +970,10 @@ class Player {
       if (finalAmount === 0) {
         return { blocked: true, parried: false, absorbedMana, damage: 0, shieldBroken };
       }
+    }
+
+    if (finalAmount > 0) {
+      this.tookDamageThisWave = true;
     }
 
     // 4. Armor absorbs before HP (Warrior & others)
@@ -906,6 +1081,7 @@ class Player {
     if (this.reviveProgress >= this.reviveDuration) {
       const target = this.revivingTarget;
       target.revive();
+      this.reviveCount = (this.reviveCount || 0) + 1;
       this.revivingTarget = null;
       this.reviveProgress = 0;
       return target;
@@ -1031,6 +1207,8 @@ class Player {
       isDowned: this.isDowned,
       isDead: this.isDead,
       bleedoutTimer: Math.ceil(this.bleedoutTimer),
+      reviving: Boolean(this.revivingTarget && this.reviveProgress > 0),
+      reviveProgress: Number((this.reviveProgress || 0).toFixed(2)),
       selectedWeapon: this.selectedWeapon,
       score: this.score,
       kills: this.kills,
@@ -1043,7 +1221,10 @@ class Player {
       ultCharge: Math.floor(this.ultCharge),
       ultMaxCharge: this.ultMaxCharge,
       ultimateId: this.ultimateId,
-      hasInfiniteAmmo: this.hasInfiniteAmmo
+      hasInfiniteAmmo: this.hasInfiniteAmmo,
+      coins: Math.floor(this.coins || 0),
+      runLevels: (this.run && this.run.levels) ? this.run.levels : {},
+      isWaveReady: Boolean(this.isWaveReady)
     };
   }
 }

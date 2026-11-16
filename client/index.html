@@ -158,12 +158,18 @@
       <div id="hud-wave-sub" class="hud-wave-subtitle">ZOMBIES CÒN LẠI: 12</div>
     </div>
 
-    <!-- Top-Right Combo Meter -->
-    <div class="hud-combo">
-      <div style="font-size: 0.75rem; color: var(--text-muted); font-family: monospace;">COMBO STREAK</div>
-      <div id="hud-combo-text" class="combo-text">x1</div>
-      <div class="combo-gauge">
-        <div id="hud-combo-fill" class="combo-gauge-fill" style="width: 0%;"></div>
+    <!-- Top-Right Combo Meter & Coin Wallet -->
+    <div style="position: absolute; top: 16px; right: 20px; display: flex; flex-direction: column; align-items: flex-end; gap: 8px;">
+      <div class="hud-coins" id="hud-coins-container">
+        <span class="coin-icon">💰</span>
+        <span id="hud-coin-count" class="hud-coin-count">0</span>
+      </div>
+      <div class="hud-combo">
+        <div style="font-size: 0.75rem; color: var(--text-muted); font-family: monospace;">COMBO STREAK</div>
+        <div id="hud-combo-text" class="combo-text">x1</div>
+        <div class="combo-gauge">
+          <div id="hud-combo-fill" class="combo-gauge-fill" style="width: 0%;"></div>
+        </div>
       </div>
     </div>
 
@@ -182,6 +188,14 @@
     <!-- Bottom Center Weapon Arsenal -->
     <div class="hud-weapons" id="hud-weapons-bar">
       <!-- 8 weapon slots injected by UI -->
+    </div>
+
+    <!-- Center Revive Channel Progress -->
+    <div id="hud-revive-overlay" class="hud-revive-overlay hidden">
+      <div class="revive-label">🚑 ĐANG CỨU ĐỒNG ĐỘI... (GIỮ E)</div>
+      <div class="revive-bar-container">
+        <div id="hud-revive-fill" class="revive-bar-fill" style="width: 0%;"></div>
+      </div>
     </div>
   </div>
 
@@ -258,6 +272,76 @@
     </div>
   </div>
 
+  <!-- MODAL: WAVE RESULT -->
+  <div id="modal-wave-result" class="modal-overlay hidden">
+    <div class="modal-content result-modal-content">
+      <h2 id="result-wave-title" class="modal-title result-title">WAVE 1 HOÀN THÀNH</h2>
+      <div id="result-wave-mvp" class="result-mvp-card hidden">
+        <!-- Injected MVP card -->
+      </div>
+      <div id="result-wave-stats" class="result-stats-container">
+        <!-- Injected stats -->
+      </div>
+      <div class="modal-actions" style="margin-top: 18px;">
+        <button id="btn-result-skip" class="btn btn-primary" style="width: 100%; font-size: 1.1rem; padding: 12px;">VÀO CỬA HÀNG (SPACE)</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: SHOP OVERLAY -->
+  <div id="modal-shop" class="modal-overlay hidden">
+    <div class="modal-content shop-modal-content">
+      <div class="shop-header">
+        <div class="shop-title-group">
+          <h2 class="shop-title">CỬA HÀNG TIẾP TẾ</h2>
+          <span id="shop-wave-badge" class="shop-wave-badge">WAVE 1 XONG</span>
+        </div>
+        <div class="shop-header-status">
+          <div class="shop-wallet" title="Coin cá nhân">💰 <span id="shop-coin-display">0</span></div>
+          <div class="shop-fund-box" style="display: flex; align-items: center; gap: 6px; background: rgba(255, 193, 7, 0.15); border: 1px solid rgba(255, 193, 7, 0.4); padding: 4px 8px; border-radius: 6px;">
+            <span style="font-size: 0.85rem; font-weight: bold; color: #ffc107;">🤝 Quỹ: <strong id="shop-fund-display">0</strong> 💰</span>
+            <button id="btn-donate-10" class="btn-donate" title="Góp 10 coin vào quỹ đội">+10</button>
+            <button id="btn-donate-50" class="btn-donate" title="Góp 50 coin vào quỹ đội">+50</button>
+            <button id="btn-request-coins" class="btn-donate" title="Ping đồng đội: Cần coin!">📢 Xin coin</button>
+          </div>
+          <div class="shop-timer">⏱ <span id="shop-timer-display">30s</span></div>
+        </div>
+      </div>
+      <div class="shop-tabs" id="shop-tabs-bar">
+        <button class="shop-tab active" data-tab="common" id="tab-btn-common">[1] CHUNG</button>
+        <button class="shop-tab" data-tab="class" id="tab-btn-class">[2] LỚP</button>
+        <button class="shop-tab" data-tab="ult" id="tab-btn-ult">[3] CHIÊU CUỐI</button>
+        <button class="shop-tab" data-tab="team" id="tab-btn-team">[4] ĐỒNG ĐỘI</button>
+        <button class="shop-tab" data-tab="consumable" id="tab-btn-consumable">[5] TIÊU HAO</button>
+      </div>
+      <div class="shop-body">
+        <div class="shop-item-list" id="shop-item-list">
+          <!-- Item list injected -->
+        </div>
+        <div class="shop-preview-pane" id="shop-preview-pane">
+          <div class="preview-header">
+            <h3 id="preview-item-name">CHỌN VẬT PHẨM</h3>
+            <span id="preview-item-level" class="preview-level-badge">Lv 0/8</span>
+          </div>
+          <p id="preview-item-desc" class="preview-desc">Chọn một món đồ bên trái để xem chi tiết nâng cấp.</p>
+          <div id="preview-stat-diff" class="preview-diff-box">
+            <span>--</span>
+          </div>
+          <div class="preview-buy-box">
+            <div id="preview-cost-display" class="preview-cost">Giá: -- 💰</div>
+            <button id="btn-shop-buy" class="btn btn-primary btn-buy" disabled>MUA (ENTER)</button>
+          </div>
+        </div>
+      </div>
+      <div class="shop-footer">
+        <div class="shop-team-status" id="shop-team-roster">
+          <!-- Team statuses injected -->
+        </div>
+        <button id="btn-shop-ready" class="btn btn-success btn-ready">SẴN SÀNG (SPACE)</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Notification Toast -->
   <div id="copy-toast" class="copy-toast hidden">✔ Đã sao chép link phòng!</div>
 
@@ -266,6 +350,7 @@
   <script src="vendor/socket.io.min.js"></script>
   <script src="js/deployClient.js"></script>
   <script src="js/mapsConfig.js"></script>
+  <script src="js/shopCatalog.js"></script>
   <script src="js/sprites.js"></script>
   <script src="js/weaponAudio.js"></script>
   <script src="js/zombieAudio.js"></script>

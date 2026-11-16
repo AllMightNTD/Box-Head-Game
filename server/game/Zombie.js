@@ -361,6 +361,10 @@ class Zombie {
       if (this.attackCooldown <= 0) {
         this.isAttacking = true;
         const dmgResult = target.takeDamage(this.damage, 'MELEE', { sourceX: this.x, sourceY: this.y });
+        if (target.thornsPct && target.thornsPct > 0) {
+          const reflectDmg = Math.max(1, Math.round(this.damage * target.thornsPct));
+          this.takeDamage(reflectDmg, 'THORNS');
+        }
         if (this.type === 'VAMPIRE' && (!dmgResult || !dmgResult.blocked)) {
           this.hp = Math.min(this.maxHp, this.hp + 15); // Lifesteal
         }

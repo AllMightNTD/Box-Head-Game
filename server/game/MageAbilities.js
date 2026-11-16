@@ -9,51 +9,15 @@
 
 const {
   MAGE_SKILLS,
-  MAGE_AMMO_PICKUP,
   getMageSkillBySlot
 } = require('./MageSkillsConfig.js');
 const { Bullet } = require('./Bullet.js');
 const { resolveBlinkDestination } = require('./UltimateAbilities.js');
-
-/**
- * Normalizes angle difference into [-Math.PI, Math.PI].
- * @param {number} diff
- * @returns {number}
- */
-function normalizeAngleDiff(diff) {
-  let d = diff;
-  while (d > Math.PI) d -= 2 * Math.PI;
-  while (d < -Math.PI) d += 2 * Math.PI;
-  return d;
-}
-
-/**
- * Rolls zombie pickup drop using 18% AMMO and 7% MEDKIT probabilities.
- * @param {object} room
- * @param {object} zombie
- * @returns {object|null}
- */
-function maybeDropPickup(room, zombie) {
-  if (!room || !Array.isArray(room.pickups) || !zombie) return null;
-  const roll = Math.random();
-  let type = null;
-  if (roll < MAGE_AMMO_PICKUP.AMMO_DROP_CHANCE) {
-    type = 'AMMO';
-  } else if (roll < MAGE_AMMO_PICKUP.AMMO_DROP_CHANCE + MAGE_AMMO_PICKUP.MEDKIT_DROP_CHANCE) {
-    type = 'MEDKIT';
-  }
-  if (!type) return null;
-
-  const pickup = {
-    id: 'pk_' + Math.random().toString(36).substring(2, 7),
-    type,
-    x: Math.round(zombie.x),
-    y: Math.round(zombie.y),
-    life: 25
-  };
-  room.pickups.push(pickup);
-  return pickup;
-}
+const {
+  normalizeAngleDiff,
+  maybeDropPickup,
+  damageAndCreditZombie: sharedDamageAndCreditZombie
+} = require('./CombatUtils.js');
 
 /**
  * Clamps cursor target within maxRange from origin, falling back to angle direction.
@@ -100,52 +64,12 @@ function clampCastTarget(player, angle, maxRange, targetPos) {
  * @param {object} [options={}]
  */
 function damageAndCreditZombie(attacker, zombie, damage, sourceType, room, options = {}) {
-  if (!zombie || zombie.isDead) return;
-
-  zombie.takeDamage(damage, sourceType);
-
-  if (options.knockback && options.knockAngle !== undefined) {
-    zombie.applyKnockback(options.knockAngle, options.knockback);
-  }
-  if (options.freezeDuration) {
-    const isBoss = zombie.type === 'TANK' || zombie.type === 'DEVIL';
-    const dur = isBoss && options.bossFreezeDuration !== undefined
-      ? options.bossFreezeDuration
-      : options.freezeDuration;
-    if (dur > 0) zombie.applyFreeze(dur);
-  }
-  if (options.stunDuration && options.stunDuration > 0) {
-    zombie.applyStun(options.stunDuration);
-  }
-
-  if (zombie.isDead) {
-    if (attacker) {
-      const unlocks = attacker.recordKill(zombie.score, { awardUltCharge: false });
-      if (room && Array.isArray(room.eventsBuffer) && Array.isArray(unlocks)) {
-        for (let i = 0; i < unlocks.length; i++) {
-          room.eventsBuffer.push({
-            type: 'UNLOCKED',
-            weapon: unlocks[i].name || unlocks[i].id,
-            playerId: attacker.id,
-            slot: unlocks[i].slot
-          });
-        }
-      }
-    }
-    if (room && Array.isArray(room.eventsBuffer)) {
-      room.eventsBuffer.push({
-        type: 'ZOMBIE_DIE',
-        x: zombie.x,
-        y: zombie.y,
-        zType: zombie.type,
-        angle: zombie.angle,
-        killAngle: Number((options.killAngle !== undefined ? options.killAngle : zombie.angle).toFixed(2))
-      });
-    }
-    if (options.dropPickup !== false) {
-      maybeDropPickup(room, zombie);
-    }
-  }
+  const mult = attacker && attacker.spellDmgMultiplier ? attacker.spellDmgMultiplier : 1.0;
+  const finalDamage = mult !== 1.0 ? damage * mult : damage;
+  return sharedDamageAndCreditZombie(attacker, zombie, finalDamage, sourceType, room, {
+    ...options,
+    awardUltCharge: false
+  });
 }
 
 /**
@@ -238,6 +162,7 @@ function executeMageArcaneBolt(player, room) {
   const mx = player.x + Math.cos(player.angle) * muzzleDist;
   const my = player.y + Math.sin(player.angle) * muzzleDist;
 
+  const boltDamage = Math.round(skill.damage * (player.spellDmgMultiplier || 1.0));
   const bolt = new Bullet(
     'b_ab_' + Math.random().toString(36).substring(2, 8),
     player.id,
@@ -247,7 +172,7 @@ function executeMageArcaneBolt(player, room) {
     {
       type: 'arcane_bolt',
       speed: skill.speed,
-      damage: skill.damage,
+      damage: boltDamage,
       range: skill.range,
       radius: skill.radius,
       knockback: skill.knockback,
@@ -272,11 +197,13 @@ function executeMageArcaneBolt(player, room) {
 }
 
 function castFrostNova(player, room, skill) {
+  const aoeMult = player.spellAoeMultiplier || 1.0;
+  const effRadius = Math.round(skill.radius * aoeMult);
   const zombies = room.zombies || [];
   for (let i = 0; i < zombies.length; i++) {
     const z = zombies[i];
     if (!z || z.isDead) continue;
-    if (Math.hypot(z.x - player.x, z.y - player.y) <= skill.radius + z.radius) {
+    if (Math.hypot(z.x - player.x, z.y - player.y) <= effRadius + z.radius) {
       damageAndCreditZombie(player, z, skill.damage, skill.damageType, room, {
         freezeDuration: skill.freezeDuration,
         bossFreezeDuration: skill.bossFreezeDuration
@@ -290,7 +217,7 @@ function castFrostNova(player, room, skill) {
     playerId: player.id,
     x: Math.round(player.x),
     y: Math.round(player.y),
-    radius: skill.radius
+    radius: effRadius
   });
 }
 
@@ -509,15 +436,21 @@ function castMeteorStorm(player, angle, room, targetPos, skill) {
     };
   });
 
+  const dmgBonus = (player.run?.levels?.mageUltDmg || 0) * 0.12;
+  const radBonus = (player.run?.levels?.mageUltRadius || 0) * 0.08;
+  const stormRad = Math.round(skill.stormRadius * (player.spellAoeMultiplier || 1.0) * (1 + radBonus));
+  const impactRad = Math.round(skill.meteorImpactRadius * (player.spellAoeMultiplier || 1.0) * (1 + radBonus));
+  const meteorDmg = Math.round(skill.meteorDamage * (player.spellDmgMultiplier || 1.0) * (1 + dmgBonus));
+
   room.pendingMeteors = room.pendingMeteors || [];
   room.pendingMeteors.push({
     id: 'ms_' + Math.random().toString(36).substring(2, 8),
     playerId: player.id,
     x: Math.round(bounded.x),
     y: Math.round(bounded.y),
-    stormRadius: skill.stormRadius,
-    impactRadius: skill.meteorImpactRadius,
-    damage: skill.meteorDamage,
+    stormRadius: stormRad,
+    impactRadius: impactRad,
+    damage: meteorDmg,
     knockback: skill.meteorKnockback,
     timer: 0,
     meteorsDone: 0,
@@ -534,6 +467,25 @@ function castMeteorStorm(player, angle, room, targetPos, skill) {
     radius: skill.stormRadius,
     duration: skill.duration
   });
+
+  if (player.flags && player.flags.manaInfusion && room && room.players) {
+    for (const ally of room.players.values()) {
+      if (ally !== player && !ally.isDead && !ally.isDowned) {
+        if (ally.character === 'MAGE') {
+          ally.restoreMana(30);
+        } else if (ally.character === 'WARRIOR') {
+          if (typeof ally.restoreArmor === 'function') ally.restoreArmor(30);
+          else ally.armor = Math.min(ally.maxArmor, (ally.armor || 0) + 30);
+        } else {
+          for (const k of Object.keys(ally.weapons || {})) {
+            if (ally.weapons[k] && ally.weapons[k].unlocked) {
+              ally.addAmmo(k, 30);
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 /**
@@ -570,9 +522,16 @@ function triggerMageSkill(player, slot, angle, room, targetPos = null) {
   if (skillState.cooldown > 0) {
     return { activated: false, reason: 'ON_COOLDOWN' };
   }
-  if (player.mana + 1e-6 < skill.manaCost) {
+  const manaCost = Math.max(0, Math.round(skill.manaCost * (1 - (player.manaCostReduction || 0))));
+  if (player.mana + 1e-6 < manaCost) {
     return { activated: false, reason: 'NO_MANA' };
   }
+
+  let cd = skill.cooldown * (1 - (player.spellCooldownReduction || 0));
+  if (slot === 5 && player.run?.levels?.blinkCd) {
+    cd = Math.max(1.0, cd - player.run.levels.blinkCd * 0.5);
+  }
+  const finalCd = Math.max(0.5, cd);
 
   room.eventsBuffer = room.eventsBuffer || [];
   room.zombies = room.zombies || [];
@@ -582,13 +541,13 @@ function triggerMageSkill(player, slot, angle, room, targetPos = null) {
   if (slot === 3) {
     const hit = castChainLightning(player, safeAngle, room, targetPos, skill);
     if (!hit) return { activated: false, reason: 'NO_TARGET' };
-    player.consumeMana(skill.manaCost);
-    skillState.cooldown = skill.cooldown;
+    player.consumeMana(manaCost);
+    skillState.cooldown = finalCd;
     return { activated: true, skillId: skill.id };
   }
 
-  player.consumeMana(skill.manaCost);
-  skillState.cooldown = skill.cooldown;
+  player.consumeMana(manaCost);
+  skillState.cooldown = finalCd;
 
   if (slot === 2) castFrostNova(player, room, skill);
   else if (slot === 4) castFireball(player, safeAngle, room, skill);

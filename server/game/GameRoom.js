@@ -2,6 +2,7 @@ const { Player } = require('./Player.js');
 const { Zombie } = require('./Zombie.js');
 const { Bullet } = require('./Bullet.js');
 const { Barricade, Barrel } = require('./Barricade.js');
+const { TeamTurret } = require('./TeamTurret.js');
 const { GameMap } = require('./Map.js');
 const { WEAPONS } = require('./WeaponsConfig.js');
 const { ULT_CHARGE_CONFIG } = require('./UltimateConfig.js');
@@ -11,9 +12,9 @@ const {
   executeMageArcaneBolt,
   triggerMageSkill,
   explodeMageFireball,
-  updateMageRoomSystems,
-  maybeDropPickup
+  updateMageRoomSystems
 } = require('./MageAbilities.js');
+const { creditZombieKill } = require('./CombatUtils.js');
 const { WARRIOR_ARMOR_CONFIG } = require('./WarriorSkillsConfig.js');
 const {
   executeWarriorBasicAttack,
@@ -22,6 +23,12 @@ const {
   applyWarriorAmmoPickup,
   isFrontalShieldBlocking
 } = require('./WarriorAbilities.js');
+const {
+  SHOP_STATE,
+  PHASE_DURATIONS,
+  calculateWaveClearBonus,
+  tryBuy
+} = require('./ShopConfig.js');
 
 class GameRoom {
   constructor(id, name, io, mapId = 'THE_ROOMS', options = {}) {
@@ -47,6 +54,7 @@ class GameRoom {
     this.zombies = [];
     this.bullets = [];
     this.barricades = [];
+    this._tickBarrels = [];
     this.pickups = [];
     this.drones = [];
     this.groundZones = [];
@@ -54,6 +62,14 @@ class GameRoom {
     this.pendingSlams = [];
 
     this.state = 'LOBBY'; // LOBBY | PLAYING | INTERMISSION | GAMEOVER
+    this.phase = SHOP_STATE.COMBAT;
+    this.phaseTimer = 0;
+    this.waveDurationTimer = 0;
+    this.fund = { coins: 0 };
+    this.teamUpgrades = {};
+    this.turrets = [];
+    this.supplyStation = null;
+    this.lastWaveMvp = null;
     this.wave = 1;
     this.waveTotalZombies = 0;
     this.zombiesSpawnedInWave = 0;
@@ -64,6 +80,155 @@ class GameRoom {
 
     this.gameLoopInterval = null;
     this.eventsBuffer = [];
+  }
+
+  initMap(mapId) {
+    this.setMap(mapId);
+  }
+
+  setPhase(phase, duration) {
+    this.phase = phase;
+    this.phaseTimer = duration;
+    this.intermissionTimer = duration;
+    if (phase === SHOP_STATE.COMBAT) {
+      this.state = 'PLAYING';
+    } else {
+      this.state = 'INTERMISSION';
+    }
+    this.eventsBuffer.push({
+      type: 'PHASE_CHANGE',
+      phase: this.phase,
+      duration: this.phaseTimer
+    });
+  }
+
+  setPlayerReady(playerId, ready = true) {
+    const player = this.players.get(playerId);
+    if (!player) return false;
+    player.isWaveReady = Boolean(ready);
+
+    if (this.phase === SHOP_STATE.SHOP) {
+      this.checkAllPlayersReady();
+    }
+    return true;
+  }
+
+  checkAllPlayersReady() {
+    let activePlayers = 0;
+    let readyPlayers = 0;
+    for (const p of this.players.values()) {
+      if (!p.isDead) {
+        activePlayers++;
+        if (p.isWaveReady) {
+          readyPlayers++;
+        }
+      }
+    }
+    if (activePlayers > 0 && readyPlayers >= activePlayers) {
+      this.setPhase(SHOP_STATE.COUNTDOWN, PHASE_DURATIONS.COUNTDOWN);
+      return true;
+    }
+    return false;
+  }
+
+  hasTeamUpgrade(upgradeId) {
+    return Boolean(this.teamUpgrades && this.teamUpgrades[upgradeId]);
+  }
+
+  spawnTurret(level = 1) {
+    if (this.turrets && this.turrets.length > 0) {
+      this.turrets[0].upgrade(level);
+    } else {
+      const sp = (this.map && this.map.playerSpawns && this.map.playerSpawns[0]) || { x: 400, y: 300 };
+      const turret = new TeamTurret(`turret_${this.id}_1`, sp.x + 50, sp.y, level);
+      this.turrets.push(turret);
+    }
+    this.eventsBuffer.push({
+      type: 'TURRET_SPAWN',
+      level,
+      turret: this.turrets[0].serialize()
+    });
+  }
+
+  spawnSupplyStation() {
+    const sp = (this.map && this.map.playerSpawns && this.map.playerSpawns[0]) || { x: 400, y: 300 };
+    this.supplyStation = {
+      id: `supply_${this.id}`,
+      x: sp.x - 50,
+      y: sp.y + 30,
+      radius: 150
+    };
+    this.eventsBuffer.push({
+      type: 'SUPPLY_STATION_SPAWN',
+      station: this.supplyStation
+    });
+  }
+
+  reviveDownedTeammate(rescuer) {
+    for (const p of this.players.values()) {
+      if (p.isDowned || p.isDead) {
+        p.isDead = false;
+        p.isDowned = false;
+        p.hp = Math.max(p.hp, Math.floor(p.maxHp * 0.5));
+        if (rescuer) {
+          rescuer.reviveCount = (rescuer.reviveCount || 0) + 1;
+        }
+        this.eventsBuffer.push({
+          type: 'REVIVE',
+          targetId: p.id,
+          rescuerId: rescuer ? rescuer.id : null,
+          byKit: true
+        });
+        return p;
+      }
+    }
+    return null;
+  }
+
+  calculateWaveMvp() {
+    const players = Array.from(this.players.values());
+    if (players.length === 0) return null;
+
+    let best = players[0];
+    let bestScore = -1;
+
+    for (const p of players) {
+      const kills = p.waveKills || 0;
+      const dmg = p.waveDamage || 0;
+      const revives = p.reviveCount || 0;
+      const composite = kills * 10 + Math.floor(dmg / 10) + revives * 50 + (p.score || 0);
+
+      if (composite > bestScore) {
+        bestScore = composite;
+        best = p;
+      }
+    }
+
+    let title = 'Chiến Binh Xuất Sắc';
+    const maxRevives = Math.max(...players.map(p => p.reviveCount || 0));
+    const maxDmg = Math.max(...players.map(p => p.waveDamage || 0));
+    const maxKills = Math.max(...players.map(p => p.waveKills || 0));
+
+    if ((best.reviveCount || 0) > 0 && (best.reviveCount || 0) === maxRevives) {
+      title = 'Cứu Tinh Đồng Đội';
+    } else if ((best.waveKills || 0) > 0 && (best.waveKills || 0) === maxKills) {
+      title = 'Thợ Săn Zombie';
+    } else if ((best.waveDamage || 0) > 0 && (best.waveDamage || 0) === maxDmg) {
+      title = 'Hỏa Lực Vô Địch';
+    }
+
+    const mvpObj = {
+      playerId: best.id,
+      playerName: best.name,
+      character: best.character,
+      kills: best.waveKills || 0,
+      damage: Math.round(best.waveDamage || 0),
+      revives: best.reviveCount || 0,
+      score: best.score || 0,
+      title
+    };
+    this.lastWaveMvp = mvpObj;
+    return mvpObj;
   }
 
   setMap(mapId) {
@@ -84,6 +249,10 @@ class GameRoom {
   }
 
   addPlayer(socketId, name, character) {
+    if (socketId instanceof Player) {
+      this.players.set(socketId.id, socketId);
+      return socketId;
+    }
     const spawnIndex = this.players.size % this.map.playerSpawns.length;
     const spawn = this.map.playerSpawns[spawnIndex];
     const player = new Player(socketId, name, character, spawn.x, spawn.y);
@@ -100,10 +269,19 @@ class GameRoom {
 
   startGame() {
     this.state = 'PLAYING';
+    this.phase = SHOP_STATE.COMBAT;
+    this.phaseTimer = 0;
+    this.waveDurationTimer = 0;
+    this.fund = { coins: 0 };
+    this.teamUpgrades = {};
+    this.turrets = [];
+    this.supplyStation = null;
+    this.lastWaveMvp = null;
     this.wave = 1;
     this.zombies = [];
     this.bullets = [];
     this.barricades = [];
+    this._tickBarrels = [];
     this.pickups = [];
     this.drones = [];
     this.groundZones = [];
@@ -167,10 +345,31 @@ class GameRoom {
 
   startWave(waveNum) {
     this.wave = waveNum;
+    this.phase = SHOP_STATE.COMBAT;
+    this.waveDurationTimer = 0;
     this.waveTotalZombies = 12 + waveNum * 8;
     this.zombiesSpawnedInWave = 0;
     this.spawnInterval = Math.max(0.2, 1.2 - waveNum * 0.05);
     this.spawnTimer = 0.5;
+
+    for (const p of this.players.values()) {
+      p.tookDamageThisWave = false;
+      p.isWaveReady = false;
+      p.waveKills = 0;
+      p.waveDamage = 0;
+      if (p.isDowned || p.isDead) {
+        p.isDowned = false;
+        p.isDead = false;
+        p.hp = Math.ceil(p.maxHp * 0.5);
+      }
+      if (this.hasTeamUpgrade('teamArmor')) {
+        p.teamArmorActive = true;
+        if (typeof p.recalcStats === 'function') p.recalcStats();
+      }
+      if (p.run?.levels?.ultStartWave && p.character !== 'MAGE' && typeof p.addUltCharge === 'function') {
+        p.addUltCharge(p.ultMaxCharge * p.run.levels.ultStartWave * 0.10);
+      }
+    }
 
     this.eventsBuffer.push({
       type: 'WAVE_START',
@@ -229,8 +428,15 @@ class GameRoom {
 
     if (!player.canShoot(weapon.type)) return;
 
-    player.fireCooldown = weapon.fireDelay;
+    const fireDelay = player.getWeaponFireDelay
+      ? player.getWeaponFireDelay(weapon.id, weapon.fireDelay)
+      : weapon.fireDelay;
+    player.fireCooldown = fireDelay;
     player.consumeAmmo(weapon.type);
+
+    const bulletDamage = player.getWeaponDamage
+      ? player.getWeaponDamage(weapon.id, weapon.damage)
+      : weapon.damage;
 
     // Muzzle position slightly forward for 2x weapon
     const muzzleDist = player.radius + 22;
@@ -257,7 +463,7 @@ class GameRoom {
           spreadAngle,
           {
             speed: weapon.bulletSpeed + (Math.random() * 80 - 40),
-            damage: weapon.damage,
+            damage: bulletDamage,
             range: weapon.range,
             type: 'shotgun',
             knockback: weapon.knockback
@@ -275,7 +481,7 @@ class GameRoom {
         player.angle,
         {
           speed: 3000,
-          damage: weapon.damage,
+          damage: bulletDamage,
           range: weapon.range,
           type: 'railgun',
           penetration: true
@@ -285,6 +491,9 @@ class GameRoom {
     } else {
       // Standard bullet or rocket or grenade
       const spread = weapon.spread ? (Math.random() * weapon.spread - weapon.spread / 2) : 0;
+      const gBonus = (weapon.type === 'grenade' && player.run?.levels?.grenadeRadius)
+        ? (1 + player.run.levels.grenadeRadius * 0.10)
+        : 1.0;
       const b = new Bullet(
         'b_' + Math.random().toString(36).substring(2, 7),
         player.id,
@@ -293,11 +502,11 @@ class GameRoom {
         player.angle + spread,
         {
           speed: weapon.bulletSpeed || weapon.throwSpeed,
-          damage: weapon.damage,
+          damage: bulletDamage,
           range: weapon.range || 800,
           type: weapon.type,
           fuseTime: weapon.fuseTime,
-          explosionRadius: weapon.explosionRadius,
+          explosionRadius: weapon.explosionRadius ? Math.round(weapon.explosionRadius * gBonus) : undefined,
           knockback: weapon.knockback
         }
       );
@@ -323,7 +532,9 @@ class GameRoom {
     // Check collision with existing barricades
     for (let i = 0; i < this.barricades.length; i++) {
       const existing = this.barricades[i];
-      if (Math.hypot(existing.x - px, existing.y - py) < 36) return;
+      const bdx = existing.x - px;
+      const bdy = existing.y - py;
+      if ((bdx * bdx + bdy * bdy) < 1296) return;
     }
 
     player.fireCooldown = weapon.fireDelay;
@@ -335,6 +546,10 @@ class GameRoom {
       this.barricades.push(barrel);
     } else {
       const barricade = new Barricade(id, px, py, player.id);
+      if (player.run?.levels?.barricadeHp) {
+        barricade.maxHp = Math.round(barricade.maxHp * (1 + player.run.levels.barricadeHp * 0.25));
+        barricade.hp = barricade.maxHp;
+      }
       this.barricades.push(barricade);
     }
 
@@ -395,13 +610,35 @@ class GameRoom {
     return { activated: false };
   }
 
+  collectActiveBarrels(target = []) {
+    target.length = 0;
+    for (let i = 0; i < this.barricades.length; i++) {
+      const b = this.barricades[i];
+      if (b.type === 'barrel' && !b.isDead) {
+        target.push(b);
+      }
+    }
+    return target;
+  }
+
   triggerExplosion(x, y, radius, damage, ownerId, source = 'GENERIC') {
     const resolvedSource = (source ? String(source) : 'GENERIC').toUpperCase();
+    let effRadius = radius;
+    let effDamage = damage;
+    if (resolvedSource === 'BARREL' && ownerId) {
+      const owner = this.players.get(ownerId);
+      if (owner?.run?.levels?.barrelDmg) {
+        const bBonus = 1 + owner.run.levels.barrelDmg * 0.15;
+        effRadius = Math.round(radius * bBonus);
+        effDamage = Math.round(damage * bBonus);
+      }
+    }
+
     this.eventsBuffer.push({
       type: 'EXPLOSION',
       x: Math.round(x),
       y: Math.round(y),
-      radius: Math.round(radius),
+      radius: Math.round(effRadius),
       source: resolvedSource
     });
 
@@ -409,28 +646,21 @@ class GameRoom {
     for (let i = 0; i < this.zombies.length; i++) {
       const z = this.zombies[i];
       if (z.isDead) continue;
-      const d = Math.hypot(z.x - x, z.y - y);
-      if (d <= radius + z.radius) {
-        const falloff = 1 - (d / (radius + z.radius));
-        const effectiveDamage = Math.round(damage * Math.max(0.3, falloff));
+      const dx = z.x - x;
+      const dy = z.y - y;
+      const d2 = dx * dx + dy * dy;
+      const maxR = effRadius + z.radius;
+      if (d2 <= maxR * maxR) {
+        const d = Math.sqrt(d2);
+        const falloff = 1 - (d / maxR);
+        const effectiveDamage = Math.round(effDamage * Math.max(0.3, falloff));
         z.takeDamage(effectiveDamage, 'EXPLOSION');
-        const knockAngle = Math.atan2(z.y - y, z.x - x);
+        const knockAngle = Math.atan2(dy, dx);
         z.applyKnockback(knockAngle, 220);
 
         if (z.isDead) {
-          if (ownerId) {
-            const killer = this.players.get(ownerId);
-            if (killer) killer.recordKill(z.score);
-          }
-          this.eventsBuffer.push({
-            type: 'ZOMBIE_DIE',
-            x: z.x,
-            y: z.y,
-            zType: z.type,
-            angle: z.angle,
-            killAngle: Number(knockAngle.toFixed(2))
-          });
-          maybeDropPickup(this, z);
+          const killer = ownerId ? this.players.get(ownerId) : null;
+          creditZombieKill(killer, z, this, { killAngle: knockAngle });
         }
       }
     }
@@ -438,25 +668,33 @@ class GameRoom {
     // Damage players slightly (friendly fire reduced to 25% for safety & fun)
     for (const p of this.players.values()) {
       if (p.isDead) continue;
-      const d = Math.hypot(p.x - x, p.y - y);
-      if (d <= radius + p.radius) {
-        p.takeDamage(Math.round(damage * 0.25), 'EXPLOSION', { sourceX: x, sourceY: y });
+      const dx = p.x - x;
+      const dy = p.y - y;
+      const maxR = effRadius + p.radius;
+      if ((dx * dx + dy * dy) <= maxR * maxR) {
+        p.takeDamage(Math.round(effDamage * 0.25), 'EXPLOSION', { sourceX: x, sourceY: y });
       }
     }
 
     // Damage and trigger other barrels/barricades
-    const barrels = this.barricades.filter(b => b.type === 'barrel');
+    let barrels = null;
+    const maxBarricadeR = effRadius + 22;
+    const maxBarricadeR2 = maxBarricadeR * maxBarricadeR;
     for (let i = 0; i < this.barricades.length; i++) {
       const b = this.barricades[i];
       if (b.isDead) continue;
-      const d = Math.hypot(b.x - x, b.y - y);
-      if (d <= radius + 22) {
+      const dx = b.x - x;
+      const dy = b.y - y;
+      if ((dx * dx + dy * dy) <= maxBarricadeR2) {
         if (b.type === 'barrel') {
-          b.takeDamage(damage, barrels, (bx, by, br, bd, bo) => {
+          if (!barrels) {
+            barrels = this.collectActiveBarrels();
+          }
+          b.takeDamage(effDamage, barrels, (bx, by, br, bd, bo) => {
             this.triggerExplosion(bx, by, br, bd, bo, 'BARREL');
           });
         } else {
-          b.takeDamage(damage);
+          b.takeDamage(effDamage);
         }
       }
     }
@@ -525,10 +763,11 @@ class GameRoom {
       }
     }
 
-    // Check all players dead/downed -> GAMEOVER
+    // Check all players dead/downed during COMBAT -> GAMEOVER
     const anyAlive = playersArr.some(p => !p.isDowned && !p.isDead);
-    if (!anyAlive && playersArr.length > 0) {
+    if (this.state === 'PLAYING' && !anyAlive && playersArr.length > 0) {
       this.state = 'GAMEOVER';
+      this.stop();
       this.eventsBuffer.push({ type: 'GAME_OVER', wave: this.wave });
       this.broadcastSnapshot();
       return;
@@ -536,6 +775,7 @@ class GameRoom {
 
     // 2. Wave Management
     if (this.state === 'PLAYING') {
+      this.waveDurationTimer += dt;
       if (this.zombiesSpawnedInWave < this.waveTotalZombies) {
         this.spawnTimer -= dt;
         if (this.spawnTimer <= 0) {
@@ -545,30 +785,92 @@ class GameRoom {
       } else if (this.zombies.length === 0) {
         // Wave complete!
         this.state = 'INTERMISSION';
-        this.intermissionTimer = this.intermissionDuration;
-        this.eventsBuffer.push({ type: 'WAVE_CLEAR', wave: this.wave });
+        this.setPhase(SHOP_STATE.WAVE_CLEAR, PHASE_DURATIONS.WAVE_CLEAR);
+        const waveMvp = this.calculateWaveMvp();
+        this.eventsBuffer.push({ type: 'WAVE_CLEAR', wave: this.wave, mvp: waveMvp });
 
-        // Revive any downed players on wave clear
+        // Calculate and award end-of-wave coin bonuses & restore resources
         for (const p of playersArr) {
-          if (p.isDowned && !p.isDead) {
-            p.isDowned = false;
-            p.hp = 50;
-          }
           if (!p.isDead && p.character === 'MAGE') {
             p.restoreMana(p.maxMana * MAGE_MANA_CONFIG.WAVE_CLEAR_RESTORE_RATIO);
           }
           if (!p.isDead && p.character === 'WARRIOR') {
             p.restoreArmor(Math.ceil(p.maxArmor * WARRIOR_ARMOR_CONFIG.WAVE_CLEAR_RESTORE_RATIO));
           }
+          const bonus = calculateWaveClearBonus({
+            wave: this.wave,
+            tookDamage: Boolean(p.tookDamageThisWave),
+            clearTimeSec: this.waveDurationTimer || 30,
+            targetTimeSec: 20 + this.wave * 10,
+            maxCombo: p.maxCombo || 1
+          });
+          p.coins = (p.coins || 0) + bonus.total;
+          this.eventsBuffer.push({
+            type: 'WAVE_BONUS',
+            playerId: p.id,
+            bonus,
+            mvp: waveMvp
+          });
         }
       }
     } else if (this.state === 'INTERMISSION') {
-      this.intermissionTimer -= dt;
-      if (this.intermissionTimer <= 0) {
-        this.state = 'PLAYING';
-        this.startWave(this.wave + 1);
+      this.phaseTimer -= dt;
+      this.intermissionTimer = this.phaseTimer;
+
+      if (this.phase === SHOP_STATE.WAVE_CLEAR) {
+        if (this.phaseTimer <= 0) {
+          this.setPhase(SHOP_STATE.RESULT, PHASE_DURATIONS.RESULT);
+        }
+      } else if (this.phase === SHOP_STATE.RESULT) {
+        if (this.phaseTimer <= 0) {
+          this.setPhase(SHOP_STATE.SHOP, PHASE_DURATIONS.SHOP);
+          // Auto-heal 25% max HP and reset ready state & purchase limits
+          for (const p of playersArr) {
+            if (!p.isDead && !p.isDowned) {
+              p.heal(Math.ceil(p.maxHp * 0.25));
+            }
+            p.isWaveReady = false;
+            if (p.run && p.run.purchasesThisWave) {
+              p.run.purchasesThisWave = {};
+            }
+          }
+        }
+      } else if (this.phase === SHOP_STATE.SHOP) {
+        if (this.phaseTimer <= 0) {
+          this.setPhase(SHOP_STATE.COUNTDOWN, PHASE_DURATIONS.COUNTDOWN);
+        }
+      } else if (this.phase === SHOP_STATE.COUNTDOWN) {
+        if (this.phaseTimer <= 0) {
+          // Revive any downed players on new wave start
+          for (const p of playersArr) {
+            if (p.isDowned && !p.isDead) {
+              p.isDowned = false;
+              p.hp = Math.ceil(p.maxHp * 0.5);
+            }
+            p.tookDamageThisWave = false;
+            p.isWaveReady = false;
+            if (!p.isDead && p.character === 'MAGE') {
+              p.restoreMana(p.maxMana * MAGE_MANA_CONFIG.WAVE_CLEAR_RESTORE_RATIO);
+            }
+            if (!p.isDead && p.character === 'WARRIOR') {
+              p.restoreArmor(Math.ceil(p.maxArmor * WARRIOR_ARMOR_CONFIG.WAVE_CLEAR_RESTORE_RATIO));
+            }
+          }
+          this.state = 'PLAYING';
+          this.phase = SHOP_STATE.COMBAT;
+          this.startWave(this.wave + 1);
+        }
+      } else {
+        if (this.phaseTimer <= 0) {
+          this.state = 'PLAYING';
+          this.phase = SHOP_STATE.COMBAT;
+          this.startWave(this.wave + 1);
+        }
       }
     }
+
+    // Collect active barrels once for the tick before bullet/zombie updates
+    this.collectActiveBarrels(this._tickBarrels);
 
     // 3. Update Bullets
     for (let i = this.bullets.length - 1; i >= 0; i--) {
@@ -608,7 +910,9 @@ class GameRoom {
         for (let j = 0; j < this.zombies.length; j++) {
           const z = this.zombies[j];
           if (z.isDead) continue;
+          if (b.hitTargets && b.hitTargets.has(z.id)) continue;
           if (b.checkHit(z)) {
+            if (b.hitTargets) b.hitTargets.add(z.id);
             if (b.isMageFireball) {
               b.isDead = true;
               explodeMageFireball(b.x, b.y, b.explosionRadius, b.explosionDamage, b.ownerId, this);
@@ -617,7 +921,14 @@ class GameRoom {
 
             const shooter = this.players.get(b.ownerId);
             const warCryMultiplier = (shooter && shooter.hasWarCryBuff) ? 1.15 : 1.0;
-            const effectiveDamage = Math.round(b.damage * warCryMultiplier);
+            let longRangeMult = 1.0;
+            if (shooter && shooter.run?.levels?.sniperLongRange) {
+              const dToTarget = Math.hypot(z.x - shooter.x, z.y - shooter.y);
+              if (dToTarget > 300) {
+                longRangeMult = 1 + shooter.run.levels.sniperLongRange * 0.06;
+              }
+            }
+            const effectiveDamage = Math.round(b.damage * warCryMultiplier * longRangeMult);
             z.takeDamage(effectiveDamage, b.damageType || 'BULLET');
             z.applyKnockback(b.angle, b.knockback);
             this.eventsBuffer.push({
@@ -638,24 +949,10 @@ class GameRoom {
             }
 
             if (z.isDead) {
-              if (shooter) {
-                const unlocks = shooter.recordKill(z.score, { awardUltCharge: !b.fromUlt && shooter.character !== 'MAGE' });
-                if (unlocks.length > 0) {
-                  for (const u of unlocks) {
-                    this.eventsBuffer.push({ type: 'UNLOCKED', weapon: u.name || u.id, playerId: shooter.id });
-                  }
-                }
-              }
-              this.eventsBuffer.push({
-                type: 'ZOMBIE_DIE',
-                x: z.x,
-                y: z.y,
-                zType: z.type,
-                angle: z.angle,
-                killAngle: Number((b.angle || 0).toFixed(2))
+              creditZombieKill(shooter, z, this, {
+                awardUltCharge: Boolean(shooter && !b.fromUlt && shooter.character !== 'MAGE'),
+                killAngle: b.angle || 0
               });
-
-              maybeDropPickup(this, z);
             }
 
             if (!b.penetration) {
@@ -666,24 +963,20 @@ class GameRoom {
         }
 
         // Bullet hitting barrels
-        for (let j = 0; j < this.barricades.length; j++) {
-          const bar = this.barricades[j];
+        for (let j = 0; j < this._tickBarrels.length; j++) {
+          const bar = this._tickBarrels[j];
           if (bar.isDead) continue;
-          if (bar.type === 'barrel') {
-            const hit = (Math.hypot(b.x - bar.x, b.y - bar.y) <= (b.radius + bar.radius));
-            if (hit) {
-              if (b.isMageFireball) {
-                b.isDead = true;
-                explodeMageFireball(b.x, b.y, b.explosionRadius, b.explosionDamage, b.ownerId, this);
-                break;
-              }
-              const barrels = this.barricades.filter(x => x.type === 'barrel');
-              bar.takeDamage(b.damage, barrels, (bx, by, br, bd, bo) => {
-                this.triggerExplosion(bx, by, br, bd, b.ownerId, 'BARREL');
-              });
+          if (b.checkHit(bar)) {
+            if (b.isMageFireball) {
               b.isDead = true;
+              explodeMageFireball(b.x, b.y, b.explosionRadius, b.explosionDamage, b.ownerId, this);
               break;
             }
+            bar.takeDamage(b.damage, this._tickBarrels, (bx, by, br, bd, bo) => {
+              this.triggerExplosion(bx, by, br, bd, b.ownerId, 'BARREL');
+            });
+            b.isDead = true;
+            break;
           }
         }
       }
@@ -718,18 +1011,17 @@ class GameRoom {
     }
 
     // 4.5. Check Zombie Contact with Explosive Barrels (Instant Detonation)
-    const activeBarrels = this.barricades.filter(b => b.type === 'barrel' && !b.isDead);
-    for (let i = 0; i < activeBarrels.length; i++) {
-      const bar = activeBarrels[i];
+    for (let i = 0; i < this._tickBarrels.length; i++) {
+      const bar = this._tickBarrels[i];
       if (bar.isDead) continue;
       for (let j = 0; j < this.zombies.length; j++) {
         const z = this.zombies[j];
         if (z.isDead) continue;
         const contactDist = z.radius + bar.radius + 6;
-        const dist = Math.hypot(z.x - bar.x, z.y - bar.y);
-        if (dist <= contactDist) {
-          const allBarrels = this.barricades.filter(x => x.type === 'barrel');
-          bar.detonate(allBarrels, (bx, by, br, bd, bo) => {
+        const dx = z.x - bar.x;
+        const dy = z.y - bar.y;
+        if ((dx * dx + dy * dy) <= (contactDist * contactDist)) {
+          bar.detonate(this._tickBarrels, (bx, by, br, bd, bo) => {
             this.triggerExplosion(bx, by, br, bd, bar.ownerId, 'BARREL');
           });
           break;
@@ -750,6 +1042,79 @@ class GameRoom {
     // 4.8. Update Mage groundZones & pendingMeteors
     updateMageRoomSystems(dt, this);
 
+    // 4.9. Update Co-op Turrets
+    if (this.turrets && this.turrets.length > 0) {
+      for (let i = this.turrets.length - 1; i >= 0; i--) {
+        const ev = this.turrets[i].update(dt, this.zombies, this.bullets);
+        if (ev) {
+          this.eventsBuffer.push(ev);
+        }
+      }
+    }
+
+    // 4.10. Update Co-op Healing Aura
+    if (this.hasTeamUpgrade('healingAura')) {
+      for (let i = 0; i < playersArr.length; i++) {
+        const p1 = playersArr[i];
+        if (p1.isDead || p1.isDowned) continue;
+        let nearTeammate = false;
+        for (let j = 0; j < playersArr.length; j++) {
+          if (i === j) continue;
+          const p2 = playersArr[j];
+          if (p2.isDead || p2.isDowned) continue;
+          if (Math.hypot(p1.x - p2.x, p1.y - p2.y) <= 200) {
+            nearTeammate = true;
+            break;
+          }
+        }
+        if (nearTeammate) {
+          p1.hp = Math.min(p1.maxHp, p1.hp + 0.5 * dt);
+        }
+      }
+    }
+
+    // 4.11. Update Co-op Supply Station
+    if (this.supplyStation) {
+      for (const p of this.players.values()) {
+        if (p.isDead || p.isDowned) continue;
+        if (p.supplyClaimedWave !== this.wave) {
+          const d = Math.hypot(p.x - this.supplyStation.x, p.y - this.supplyStation.y);
+          if (d <= this.supplyStation.radius) {
+            p.supplyClaimedWave = this.wave;
+            p.heal(Math.round(p.maxHp * 0.20));
+            if (p.character === 'MAGE') {
+              p.restoreMana(Math.round(p.maxMana * 0.5));
+            } else if (p.character === 'WARRIOR') {
+              p.restoreArmor(Math.round(p.maxArmor * 0.3));
+            } else {
+              for (const k of Object.keys(p.weapons)) {
+                if (p.weapons[k].unlocked) {
+                  p.addAmmo(k, Math.ceil(WEAPONS[k].startingAmmo * 0.5));
+                }
+              }
+            }
+            this.eventsBuffer.push({
+              type: 'SUPPLY_STATION_HEAL',
+              playerId: p.id,
+              x: this.supplyStation.x,
+              y: this.supplyStation.y
+            });
+          }
+        }
+      }
+    }
+
+    // 4.12. Update Radar Ping on Boss/Special Zombies
+    if (this.hasTeamUpgrade('radar')) {
+      for (let i = 0; i < this.zombies.length; i++) {
+        const z = this.zombies[i];
+        if (!z || z.isDead) continue;
+        if (z.type === 'boss' || z.type === 'devil' || z.type === 'butcher' || z.type === 'burned' || z.type === 'mutant' || z.type === 'spitter') {
+          z.isRadarPinged = true;
+        }
+      }
+    }
+
     // 5. Update Pickups & Check collection
     for (let i = this.pickups.length - 1; i >= 0; i--) {
       const p = this.pickups[i];
@@ -759,11 +1124,32 @@ class GameRoom {
         continue;
       }
 
+      // Magnet pull towards nearby alive players
       for (let j = 0; j < playersArr.length; j++) {
         const player = playersArr[j];
         if (player.isDead || player.isDowned) continue;
-        if (Math.hypot(player.x - p.x, player.y - p.y) < player.radius + 26) {
-          if (p.type === 'MEDKIT') {
+        const magnetRange = player.magnetRadius || 60;
+        const dx = player.x - p.x;
+        const dy = player.y - p.y;
+        const distSq = dx * dx + dy * dy;
+        if (distSq < magnetRange * magnetRange && distSq > 0) {
+          const dist = Math.sqrt(distSq);
+          const pullSpeed = 300 * dt;
+          p.x += (dx / dist) * Math.min(dist, pullSpeed);
+          p.y += (dy / dist) * Math.min(dist, pullSpeed);
+        }
+      }
+
+      for (let j = 0; j < playersArr.length; j++) {
+        const player = playersArr[j];
+        if (player.isDead || player.isDowned) continue;
+        const pickupDist = player.radius + 26;
+        const dx = player.x - p.x;
+        const dy = player.y - p.y;
+        if ((dx * dx + dy * dy) < pickupDist * pickupDist) {
+          if (p.type === 'COIN') {
+            player.coins = (player.coins || 0) + (p.value || 3);
+          } else if (p.type === 'MEDKIT') {
             player.heal(40);
           } else {
             if (player.character === 'MAGE') {
@@ -775,6 +1161,27 @@ class GameRoom {
                 if (player.weapons[key].unlocked) {
                   const conf = WEAPONS[key];
                   player.addAmmo(key, Math.ceil(conf.startingAmmo * 0.75));
+                }
+              }
+            }
+
+            if (player.flags && player.flags.sharedAmmoBox) {
+              for (const ally of playersArr) {
+                if (ally !== player && !ally.isDead && !ally.isDowned) {
+                  const dAlly = Math.hypot(ally.x - player.x, ally.y - player.y);
+                  if (dAlly <= 250) {
+                    if (ally.character === 'MAGE') {
+                      ally.restoreMana(Math.ceil(ally.maxMana * 0.25));
+                    } else if (ally.character === 'WARRIOR') {
+                      ally.restoreArmor(Math.ceil(ally.maxArmor * 0.25));
+                    } else {
+                      for (const k of Object.keys(ally.weapons)) {
+                        if (ally.weapons[k].unlocked) {
+                          ally.addAmmo(k, Math.ceil(WEAPONS[k].startingAmmo * 0.25));
+                        }
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -797,9 +1204,16 @@ class GameRoom {
       roomId: this.id,
       mapId: this.mapId,
       state: this.state,
+      phase: this.phase,
+      phaseTimer: Number((this.phaseTimer || 0).toFixed(1)),
       wave: this.wave,
       zombiesLeft: this.zombies.length + (this.waveTotalZombies - this.zombiesSpawnedInWave),
       intermissionTimer: Math.ceil(this.intermissionTimer),
+      fund: this.fund ? this.fund.coins : 0,
+      teamUpgrades: this.teamUpgrades || {},
+      turrets: (this.turrets || []).map(t => t.serialize()),
+      supplyStation: this.supplyStation,
+      lastWaveMvp: this.lastWaveMvp || null,
       players: Array.from(this.players.values()).map((p, idx) => ({
         ...p.serialize(),
         playerIndex: idx
@@ -831,9 +1245,19 @@ class GameRoom {
     };
   }
 
+  update(dt) {
+    this.tick(dt, { emitSnapshot: false });
+  }
+
+  serializeSnapshot() {
+    return this.getSnapshot();
+  }
+
   broadcastSnapshot() {
     const snap = this.getSnapshot();
-    this.io.to(this.id).emit('game:snapshot', snap);
+    if (this.io && typeof this.io.to === 'function') {
+      this.io.to(this.id).emit('game:snapshot', snap);
+    }
     this.eventsBuffer = [];
   }
 

@@ -1,3 +1,13 @@
+const SHOP_CATALOG = (typeof window !== 'undefined' && window.SHOP_CATALOG)
+  ? window.SHOP_CATALOG
+  : (function () {
+      try {
+        return require('./shopCatalog.js');
+      } catch (e) {
+        return { ITEM_METADATA: {}, costOf: () => 0 };
+      }
+    })();
+
 const MAGE_SKILL_DEFINITIONS = [
   { id: 'ARCANE_BOLT', key: 1, name: 'Tia Ma Pháp', unlockCombo: 1, manaCost: 0, icon: '✨' },
   { id: 'FROST_NOVA', key: 2, name: 'Băng Giá', unlockCombo: 5, manaCost: 10, icon: '❄️' },
@@ -98,6 +108,51 @@ class UIController {
     this.hudUltStatus = document.getElementById('hud-ult-status');
     this.hudUltFill = document.getElementById('hud-ult-fill');
     this.hudUltHint = document.getElementById('hud-ult-hint');
+    this.goWaveReached = document.getElementById('go-wave-reached');
+    this.goTotalScore = document.getElementById('go-total-score');
+    this.goBestCombo = document.getElementById('go-best-combo');
+
+    // Upgrade System & Shop Overlay Elements (P1)
+    this.hudCoinCount = document.getElementById('hud-coin-count');
+    this.modalWaveResult = document.getElementById('modal-wave-result');
+    this.resultWaveTitle = document.getElementById('result-wave-title');
+    this.resultWaveStats = document.getElementById('result-wave-stats');
+    this.btnResultSkip = document.getElementById('btn-result-skip');
+
+    this.modalShop = document.getElementById('modal-shop');
+    this.shopWaveBadge = document.getElementById('shop-wave-badge');
+    this.shopCoinDisplay = document.getElementById('shop-coin-display');
+    this.shopTimerDisplay = document.getElementById('shop-timer-display');
+    this.shopTabsBar = document.getElementById('shop-tabs-bar');
+    this.shopItemList = document.getElementById('shop-item-list');
+    this.previewItemName = document.getElementById('preview-item-name');
+    this.previewItemLevel = document.getElementById('preview-item-level');
+    this.previewItemDesc = document.getElementById('preview-item-desc');
+    this.previewStatDiff = document.getElementById('preview-stat-diff');
+    this.previewCostDisplay = document.getElementById('preview-cost-display');
+    this.btnShopBuy = document.getElementById('btn-shop-buy');
+    this.shopTeamRoster = document.getElementById('shop-team-roster');
+    this.btnShopReady = document.getElementById('btn-shop-ready');
+    this.shopFundDisplay = document.getElementById('shop-fund-display');
+    this.btnDonate10 = document.getElementById('btn-donate-10');
+    this.btnDonate50 = document.getElementById('btn-donate-50');
+    this.btnRequestCoins = document.getElementById('btn-request-coins');
+    this.resultWaveMvp = document.getElementById('result-wave-mvp');
+    this.hudReviveOverlay = document.getElementById('hud-revive-overlay');
+    this.hudReviveFill = document.getElementById('hud-revive-fill');
+
+    this.currentShopTab = 'common';
+    this.selectedShopItemId = null;
+    this.isLocalReadyForWave = false;
+    this.lastRenderedPhase = null;
+    this.localPlayerCache = null;
+    this.teamFundCache = 0;
+    this.teamUpgradesCache = {};
+    this.onShopBuy = null;
+    this.onShopReady = null;
+    this.onShopDonate = null;
+    this.onShopTransfer = null;
+    this.onShopRequestCoins = null;
 
     this.ultimateMeta = {
       HUMAN: { name: 'DRONE & HÀO QUANG ĐẠN', color: '#00e676' },
@@ -120,6 +175,9 @@ class UIController {
 
     this.hudBarMode = 'GUN';
     this.mageSkillDefinitions = MAGE_SKILL_DEFINITIONS;
+    this.teamRowCache = new Map();
+    this.lastTeamIdsKey = null;
+    this.hudSlotCache = new Map();
 
     this.weaponDefinitions = [
       { id: 'PISTOL', key: 1, name: 'Pistol', unlockCombo: 1, icon: '🔫' },
@@ -138,10 +196,11 @@ class UIController {
     this.initCopyButtons();
     this.initMapSelector();
     this.initMapPreviewModal();
+    this.initShop();
   }
 
   fetchLanIp() {
-    const showLan = this.deployConfig && this.deployConfig.showLanBanner !== false && (typeof window !== 'undefined' && window.location.protocol !== 'https:');
+    const showLan = this.deployConfig && this.deployConfig.showLanBanner !== false && (typeof window !== 'undefined' && window.location && window.location.protocol !== 'https:');
     if (!showLan) {
       if (this.lanBannerTitle) {
         this.lanBannerTitle.textContent = '🌐 LINK CHƠI ONLINE (CHIA SẺ CHO BẠN BÈ):';
@@ -384,17 +443,19 @@ class UIController {
       card.id = `map-card-${map.id}`;
       card.setAttribute('data-map-id', map.id);
 
+      const safeMapId = escapeHtml(map.id);
+      const safeColor = sanitizeCssColor(map.badgeColor);
       card.innerHTML = `
         <div class="map-card-thumb">
-          <canvas width="160" height="120" id="thumb-canvas-${map.id}"></canvas>
+          <canvas width="160" height="120" id="thumb-canvas-${safeMapId}"></canvas>
         </div>
         <div class="map-card-body">
           <div style="display: flex; justify-content: space-between; align-items: center;">
-            <span class="map-card-badge" style="color: ${map.badgeColor};">${map.badge}</span>
+            <span class="map-card-badge" style="color: ${safeColor};">${escapeHtml(map.badge)}</span>
           </div>
           <div class="map-card-title">${escapeHtml(map.name)}</div>
           <div class="map-card-desc">${escapeHtml(map.desc)}</div>
-          <button class="map-card-btn-preview" data-preview-id="${map.id}">🔍 Xem chi tiết</button>
+          <button class="map-card-btn-preview" data-preview-id="${safeMapId}">🔍 Xem chi tiết</button>
         </div>
       `;
 
@@ -450,7 +511,8 @@ class UIController {
     if (!this.selectedMapNameLabel || !window.MAPS_CONFIG) return;
     const map = window.MAPS_CONFIG[this.selectedMapId];
     if (map) {
-      this.selectedMapNameLabel.innerHTML = `<span style="color: ${map.badgeColor};">${map.badge}</span> ${escapeHtml(map.name)}`;
+      const safeColor = sanitizeCssColor(map.badgeColor);
+      this.selectedMapNameLabel.innerHTML = `<span style="color: ${safeColor};">${escapeHtml(map.badge)}</span> ${escapeHtml(map.name)}`;
     }
   }
 
@@ -619,6 +681,7 @@ class UIController {
 
     if (!this.hudWeaponsBar) return;
     this.hudWeaponsBar.innerHTML = '';
+    this.hudSlotCache.clear();
 
     if (this.hudBarMode === 'MAGE') {
       this.mageSkillDefinitions.forEach(s => {
@@ -639,6 +702,12 @@ class UIController {
           }
         });
         this.hudWeaponsBar.appendChild(slot);
+        this.hudSlotCache.set(s.id, {
+          slotEl: slot,
+          ammoEl: document.getElementById('hud-ammo-' + s.id),
+          cdEl: document.getElementById('hud-cd-' + s.id),
+          cdText: document.getElementById('hud-cd-text-' + s.id)
+        });
       });
       return;
     }
@@ -662,6 +731,12 @@ class UIController {
           }
         });
         this.hudWeaponsBar.appendChild(slot);
+        this.hudSlotCache.set(s.id, {
+          slotEl: slot,
+          ammoEl: document.getElementById('hud-ammo-' + s.id),
+          cdEl: document.getElementById('hud-cd-' + s.id),
+          cdText: document.getElementById('hud-cd-text-' + s.id)
+        });
       });
       return;
     }
@@ -681,7 +756,27 @@ class UIController {
         }
       });
       this.hudWeaponsBar.appendChild(slot);
+      this.hudSlotCache.set(w.id, {
+        slotEl: slot,
+        ammoEl: document.getElementById('hud-ammo-' + w.id),
+        cdEl: null,
+        cdText: null
+      });
     });
+  }
+
+  getHudSlotRefs(id) {
+    let refs = this.hudSlotCache.get(id);
+    if (!refs || !refs.slotEl) {
+      refs = {
+        slotEl: document.getElementById('hud-weapon-' + id),
+        ammoEl: document.getElementById('hud-ammo-' + id),
+        cdEl: document.getElementById('hud-cd-' + id),
+        cdText: document.getElementById('hud-cd-text-' + id)
+      };
+      this.hudSlotCache.set(id, refs);
+    }
+    return refs;
   }
 
   showScreen(screenName) {
@@ -715,19 +810,19 @@ class UIController {
 
       const mapConf = (window.MAPS_CONFIG && window.MAPS_CONFIG[r.mapId]) || null;
       const badge = r.mapBadge || (mapConf ? mapConf.badge : '🏢 KINH ĐIỂN');
-      const badgeColor = (mapConf && mapConf.badgeColor) || '#00e5ff';
+      const badgeColor = sanitizeCssColor((mapConf && mapConf.badgeColor) || r.mapBadgeColor);
       const mapName = r.mapName || (mapConf ? mapConf.name : 'The Rooms');
 
       tr.innerHTML = `
         <td style="font-weight: bold;">${escapeHtml(r.name)}</td>
         <td>
-          <span class="map-tag" style="border-color: ${badgeColor}; color: ${badgeColor};">${badge}</span>
+          <span class="map-tag" style="border-color: ${badgeColor}; color: ${badgeColor};">${escapeHtml(badge)}</span>
           <span style="font-size: 0.88rem; margin-left: 4px;">${escapeHtml(mapName)}</span>
         </td>
-        <td>${r.playerCount} / 4</td>
-        <td style="color: ${statusColor}; font-weight: bold;">${statusText}</td>
+        <td>${Number(r.playerCount) || 0} / 4</td>
+        <td style="color: ${statusColor}; font-weight: bold;">${escapeHtml(statusText)}</td>
         <td>
-          <button class="btn btn-secondary btn-join" ${isFull || isPlaying ? 'disabled' : ''} data-room-id="${r.id}" style="padding: 6px 14px; font-size: 0.85rem;">
+          <button class="btn btn-secondary btn-join" ${isFull || isPlaying ? 'disabled' : ''} data-room-id="${escapeHtml(r.id)}" style="padding: 6px 14px; font-size: 0.85rem;">
             Tham Gia
           </button>
         </td>
@@ -798,11 +893,13 @@ class UIController {
 
       if (player) {
         const isMe = player.id === myPlayerId;
+        const safeChar = escapeHtml(player.character || 'HUMAN');
+        const safeInitial = escapeHtml((player.name || '?').substring(0, 1));
         slot.className = 'slot-card occupied' + (isMe ? ' is-me' : '');
         slot.innerHTML = `
-          <div class="slot-avatar char-${player.character}" style="box-shadow: 0 0 10px ${ringColor}; border-color: ${ringColor};">${player.name.substring(0, 1)}</div>
+          <div class="slot-avatar char-${safeChar}" style="box-shadow: 0 0 10px ${ringColor}; border-color: ${ringColor};">${safeInitial}</div>
           <div style="font-weight: bold; font-size: 1.1rem;">${escapeHtml(player.name)} ${isMe ? '(Bạn)' : ''}</div>
-          <div style="font-size: 0.85rem; color: ${ringColor}; font-weight: bold;">P${i + 1} • ${player.character}</div>
+          <div style="font-size: 0.85rem; color: ${ringColor}; font-weight: bold;">P${i + 1} • ${safeChar}</div>
           <div style="margin-top: 6px;">
             ${player.isHost ? '<span style="color: var(--accent); font-weight: bold;">👑 CHỦ PHÒNG</span>' : (player.ready ? '<span style="color: var(--success); font-weight: bold;">✔ SẴN SÀNG</span>' : '<span style="color: var(--text-muted);">Đang chờ...</span>')}
           </div>
@@ -832,72 +929,465 @@ class UIController {
     });
   }
 
+  initShop() {
+    if (this.btnResultSkip) {
+      this.btnResultSkip.addEventListener('click', () => {
+        this.hideWaveResult();
+      });
+    }
+
+    if (this.shopTabsBar) {
+      this.shopTabsBar.addEventListener('click', (e) => {
+        const btn = e.target.closest('.shop-tab');
+        if (btn && btn.dataset && btn.dataset.tab) {
+          this.switchShopTab(btn.dataset.tab);
+        }
+      });
+    }
+
+    if (this.btnShopBuy) {
+      this.btnShopBuy.addEventListener('click', () => {
+        this.triggerBuySelected();
+      });
+    }
+
+    if (this.btnShopReady) {
+      this.btnShopReady.addEventListener('click', () => {
+        this.toggleReady();
+      });
+    }
+
+    if (this.shopItemList) {
+      this.shopItemList.addEventListener('click', (e) => {
+        const card = e.target.closest('.shop-item-card');
+        if (card && card.dataset && card.dataset.id) {
+          this.selectShopItem(card.dataset.id);
+        }
+      });
+    }
+
+    if (this.btnDonate10) {
+      this.btnDonate10.addEventListener('click', () => {
+        if (typeof this.onShopDonate === 'function') {
+          this.onShopDonate(10);
+        }
+      });
+    }
+
+    if (this.btnDonate50) {
+      this.btnDonate50.addEventListener('click', () => {
+        if (typeof this.onShopDonate === 'function') {
+          this.onShopDonate(50);
+        }
+      });
+    }
+
+    if (this.btnRequestCoins) {
+      this.btnRequestCoins.addEventListener('click', () => {
+        if (typeof this.onShopRequestCoins === 'function') {
+          this.onShopRequestCoins();
+        }
+      });
+    }
+
+    if (this.shopTeamRoster) {
+      this.shopTeamRoster.addEventListener('click', (e) => {
+        const btn = e.target.closest('.btn-transfer');
+        if (btn && btn.dataset) {
+          const targetPlayerId = btn.dataset.to;
+          const amount = parseInt(btn.dataset.amt, 10) || 10;
+          if (typeof this.onShopTransfer === 'function') {
+            this.onShopTransfer(targetPlayerId, amount);
+          }
+        }
+      });
+    }
+  }
+
+  showWaveResult(bonusData, waveNum, mvpData) {
+    if (!this.modalWaveResult) return;
+    if (this.resultWaveTitle) {
+      this.resultWaveTitle.textContent = `WAVE ${waveNum || 1} HOÀN THÀNH`;
+    }
+
+    const mvp = mvpData || (bonusData && bonusData.mvp);
+    if (this.resultWaveMvp) {
+      if (mvp) {
+        if (this.resultWaveMvp.classList) this.resultWaveMvp.classList.remove('hidden');
+        this.resultWaveMvp.innerHTML = `
+          <div class="result-mvp-badge">🏆 MVP WAVE ${waveNum || 1}</div>
+          <div class="result-mvp-name">${escapeHtml(mvp.playerName || 'Chiến Binh')}</div>
+          <div class="result-mvp-title">🎖️ ${escapeHtml(mvp.title || 'Chiến Binh Xuất Sắc')}</div>
+          <div class="result-mvp-stats">
+            <span>Hạ gục: <strong>${mvp.kills || 0}</strong></span>
+            <span>Sát thương: <strong>${mvp.damage || 0}</strong></span>
+            <span>Cứu viện: <strong>${mvp.revives || 0}</strong></span>
+          </div>
+        `;
+      } else {
+        if (this.resultWaveMvp.classList) this.resultWaveMvp.classList.add('hidden');
+      }
+    }
+
+    if (this.resultWaveStats && bonusData) {
+      this.resultWaveStats.innerHTML = `
+        <div class="result-stat-row"><span>Thưởng hoàn thành wave:</span><strong>+${bonusData.clear || 0} 💰</strong></div>
+        <div class="result-stat-row"><span>Không bị thương:</span><strong>+${bonusData.noDamage || 0} 💰</strong></div>
+        <div class="result-stat-row"><span>Tốc độ vượt trội:</span><strong>+${bonusData.speed || 0} 💰</strong></div>
+        <div class="result-stat-row"><span>Chuỗi Combo cao nhất:</span><strong>+${bonusData.combo || 0} 💰</strong></div>
+        <div class="result-stat-row total"><span>TỔNG THƯỞNG:</span><strong>+${bonusData.total || 0} 💰</strong></div>
+      `;
+    }
+    if (this.modalWaveResult.classList) {
+      this.modalWaveResult.classList.remove('hidden');
+    }
+  }
+
+  hideWaveResult() {
+    if (this.modalWaveResult && this.modalWaveResult.classList) {
+      this.modalWaveResult.classList.add('hidden');
+    }
+  }
+
+  showShopModal(waveNum) {
+    if (!this.modalShop) return;
+    this.hideWaveResult();
+    if (this.shopWaveBadge) {
+      this.shopWaveBadge.textContent = `WAVE ${waveNum || 1} XONG`;
+    }
+    if (this.localPlayerCache && this.shopCoinDisplay) {
+      this.shopCoinDisplay.textContent = this.localPlayerCache.coins || 0;
+    }
+    if (this.shopFundDisplay) {
+      this.shopFundDisplay.textContent = this.teamFundCache || 0;
+    }
+    this.renderShopItems();
+    if (this.modalShop.classList) {
+      this.modalShop.classList.remove('hidden');
+    }
+  }
+
+  hideShopModal() {
+    if (this.modalShop && this.modalShop.classList) {
+      this.modalShop.classList.add('hidden');
+    }
+  }
+
+  switchShopTab(tabKey) {
+    this.currentShopTab = tabKey;
+    if (this.shopTabsBar) {
+      const tabs = this.shopTabsBar.querySelectorAll ? this.shopTabsBar.querySelectorAll('.shop-tab') : [];
+      tabs.forEach(t => {
+        if (t.classList && t.dataset) {
+          t.classList.toggle('active', t.dataset.tab === tabKey);
+        }
+      });
+    }
+    this.selectedShopItemId = null;
+    this.renderShopItems();
+  }
+
+  renderShopItems() {
+    if (!this.shopItemList) return;
+    const metadata = (SHOP_CATALOG && SHOP_CATALOG.ITEM_METADATA) ? SHOP_CATALOG.ITEM_METADATA : {};
+    const costOfFn = (SHOP_CATALOG && typeof SHOP_CATALOG.costOf === 'function') ? SHOP_CATALOG.costOf : (() => 0);
+    const p = this.localPlayerCache || {};
+    const pClass = (p.character || 'HUMAN').toUpperCase();
+    const levels = p.runLevels || {};
+
+    const filtered = Object.values(metadata).filter(it => {
+      if (this.currentShopTab === 'class') {
+        return it.tab === 'class' && it.classes && it.classes.includes(pClass);
+      }
+      if (this.currentShopTab === 'team') {
+        return it.tab === 'team' && (!it.classes || it.classes.includes(pClass));
+      }
+      return it.tab === this.currentShopTab;
+    });
+
+    this.shopItemList.innerHTML = '';
+    if (filtered.length === 0) {
+      this.shopItemList.innerHTML = '<div style="color: var(--text-muted); padding: 12px;">Không có vật phẩm trong mục này.</div>';
+      return;
+    }
+
+    filtered.forEach((item, index) => {
+      const lv = (item.scope === 'team' && this.teamUpgradesCache && this.teamUpgradesCache[item.id] !== undefined)
+        ? this.teamUpgradesCache[item.id]
+        : (levels[item.id] || 0);
+      const isMaxed = Boolean(item.maxLevel && lv >= item.maxLevel);
+      const price = costOfFn(item, lv);
+      const isSelected = item.id === this.selectedShopItemId || (!this.selectedShopItemId && index === 0);
+      if (isSelected) {
+        this.selectedShopItemId = item.id;
+      }
+
+      const card = document.createElement('div');
+      card.className = `shop-item-card ${isMaxed ? 'maxed' : ''} ${isSelected ? 'selected' : ''}`;
+      card.dataset.id = item.id;
+      card.innerHTML = `
+        <span class="shop-item-icon">${item.icon || '📦'}</span>
+        <div class="shop-item-info">
+          <div class="shop-item-name">${item.name}</div>
+          <div class="shop-item-meta">Cấp: ${lv}/${item.maxLevel || 1}</div>
+        </div>
+        <div class="shop-item-cost">${isMaxed ? 'MAX' : price + ' 💰'}</div>
+      `;
+      this.shopItemList.appendChild(card);
+    });
+
+    this.updateShopPreview();
+  }
+
+  selectShopItem(itemId) {
+    this.selectedShopItemId = itemId;
+    if (this.shopItemList && this.shopItemList.querySelectorAll) {
+      const cards = this.shopItemList.querySelectorAll('.shop-item-card');
+      cards.forEach(c => {
+        if (c.classList && c.dataset) {
+          c.classList.toggle('selected', c.dataset.id === itemId);
+        }
+      });
+    }
+    this.updateShopPreview();
+  }
+
+  updateShopPreview() {
+    const metadata = (SHOP_CATALOG && SHOP_CATALOG.ITEM_METADATA) ? SHOP_CATALOG.ITEM_METADATA : {};
+    const costOfFn = (SHOP_CATALOG && typeof SHOP_CATALOG.costOf === 'function') ? SHOP_CATALOG.costOf : (() => 0);
+    const item = metadata[this.selectedShopItemId];
+    if (!item) return;
+
+    const p = this.localPlayerCache || {};
+    const levels = p.runLevels || {};
+    const lv = (item.scope === 'team' && this.teamUpgradesCache && this.teamUpgradesCache[item.id] !== undefined)
+      ? this.teamUpgradesCache[item.id]
+      : (levels[item.id] || 0);
+    const isMaxed = Boolean(item.maxLevel && lv >= item.maxLevel);
+    const price = costOfFn(item, lv);
+    const currentCoins = item.scope === 'team' ? (this.teamFundCache || 0) : (p.coins || 0);
+
+    if (this.previewItemName) this.previewItemName.textContent = item.name;
+    if (this.previewItemLevel) this.previewItemLevel.textContent = `Lv ${lv}/${item.maxLevel || 1}`;
+    if (this.previewItemDesc) this.previewItemDesc.textContent = item.desc || '';
+    if (this.previewStatDiff) {
+      this.previewStatDiff.textContent = isMaxed
+        ? `Đã đạt cấp tối đa (${item.formatStat ? item.formatStat(lv) : 'MAX'})`
+        : (item.formatDiff ? item.formatDiff(lv) : '--');
+    }
+    if (this.previewCostDisplay) {
+      if (isMaxed) {
+        this.previewCostDisplay.textContent = 'ĐÃ ĐẠT TỐI ĐA';
+      } else {
+        const walletLabel = item.scope === 'team' ? ' (Quỹ đội)' : '';
+        this.previewCostDisplay.textContent = `Giá: ${price} 💰${walletLabel}`;
+      }
+    }
+    if (this.btnShopBuy) {
+      this.btnShopBuy.disabled = isMaxed || currentCoins < price;
+      this.btnShopBuy.textContent = isMaxed ? 'ĐÃ TỐI ĐA' : 'MUA (ENTER)';
+    }
+  }
+
+  triggerBuySelected() {
+    if (!this.selectedShopItemId) return;
+    if (typeof this.onShopBuy === 'function') {
+      this.onShopBuy(this.selectedShopItemId);
+    }
+  }
+
+  toggleReady() {
+    this.isLocalReadyForWave = !this.isLocalReadyForWave;
+    if (this.btnShopReady) {
+      this.btnShopReady.textContent = this.isLocalReadyForWave ? 'ĐÃ SẴN SÀNG (SPACE)' : 'SẴN SÀNG (SPACE)';
+      if (this.btnShopReady.classList) {
+        this.btnShopReady.classList.toggle('btn-success', !this.isLocalReadyForWave);
+        this.btnShopReady.classList.toggle('btn-secondary', this.isLocalReadyForWave);
+      }
+    }
+    if (typeof this.onShopReady === 'function') {
+      this.onShopReady(this.isLocalReadyForWave);
+    }
+  }
+
+  updateShopTimer(seconds) {
+    if (this.shopTimerDisplay) {
+      const s = Math.max(0, Math.ceil(seconds || 0));
+      this.shopTimerDisplay.textContent = `${s}s`;
+    }
+  }
+
+  updateShopTeamRoster(players) {
+    if (!this.shopTeamRoster || !Array.isArray(players)) return;
+    this.shopTeamRoster.innerHTML = '';
+    const myId = (this.localPlayerCache && this.localPlayerCache.id) || null;
+    players.forEach(p => {
+      const isMe = p.id === myId;
+      const pill = document.createElement('div');
+      pill.className = `shop-teammate-pill ${p.isWaveReady ? 'ready' : ''}`;
+      const transferBtns = !isMe ? `
+        <button class="btn-transfer" data-to="${escapeHtml(p.id)}" data-amt="10" title="Tặng 10 coin">+10💰</button>
+        <button class="btn-transfer" data-to="${escapeHtml(p.id)}" data-amt="50" title="Tặng 50 coin">+50💰</button>
+      ` : '';
+      pill.innerHTML = `<span>${escapeHtml(p.name)} (${p.coins || 0}💰):</span> <strong>${p.isWaveReady ? '✔ Sẵn sàng' : '🛒 Đang mua'}</strong>${transferBtns}`;
+      this.shopTeamRoster.appendChild(pill);
+    });
+  }
+
+  handlePhaseChange(phase, gameState, localPlayer) {
+    if (phase === 'RESULT') {
+      this.showWaveResult(gameState.lastWaveBonus, gameState.wave, gameState.lastWaveMvp);
+    } else if (phase === 'SHOP') {
+      this.isLocalReadyForWave = false;
+      if (this.btnShopReady) {
+        this.btnShopReady.textContent = 'SẴN SÀNG (SPACE)';
+        this.btnShopReady.className = 'btn btn-success btn-ready';
+      }
+      this.showShopModal(gameState.wave);
+    } else if (phase === 'COUNTDOWN') {
+      this.hideShopModal();
+      this.hideWaveResult();
+    } else if (phase === 'COMBAT') {
+      this.hideShopModal();
+      this.hideWaveResult();
+    }
+  }
+
   updateHUD(gameState, localPlayerId) {
     if (!gameState) return;
 
     // Find local player safely (fallback to first player or by id)
     const localPlayer = (gameState.players && gameState.players.find(p => p.id === localPlayerId)) ||
                         (gameState.players && gameState.players[0]) || null;
+    this.localPlayerCache = localPlayer;
 
-    // 1. Team Roster
-    this.hudTeamList.innerHTML = '';
-    if (gameState.players) {
-      gameState.players.forEach(p => {
-        const isMe = p.id === localPlayerId;
+    // Update Team Fund & Upgrades cache
+    if (gameState.fund !== undefined) {
+      this.teamFundCache = gameState.fund;
+      if (this.shopFundDisplay) {
+        this.shopFundDisplay.textContent = String(gameState.fund || 0);
+      }
+    }
+    if (gameState.teamUpgrades) {
+      this.teamUpgradesCache = gameState.teamUpgrades;
+    }
+
+    // Revive Channeling HUD
+    if (this.hudReviveOverlay) {
+      if (localPlayer && localPlayer.revivingTarget && localPlayer.reviveProgress > 0) {
+        if (this.hudReviveOverlay.classList) this.hudReviveOverlay.classList.remove('hidden');
+        const dur = localPlayer.reviveDuration || 2.0;
+        const pct = Math.min(100, Math.round((localPlayer.reviveProgress / dur) * 100));
+        if (this.hudReviveFill) {
+          this.hudReviveFill.style.width = `${pct}%`;
+        }
+      } else {
+        if (this.hudReviveOverlay.classList) this.hudReviveOverlay.classList.add('hidden');
+      }
+    }
+
+    // Update Coin HUD & Shop Display
+    if (localPlayer) {
+      if (this.hudCoinCount) {
+        this.hudCoinCount.textContent = String(localPlayer.coins || 0);
+      }
+      if (this.shopCoinDisplay) {
+        this.shopCoinDisplay.textContent = String(localPlayer.coins || 0);
+      }
+    }
+
+    // Phase management: RESULT, SHOP, COUNTDOWN, COMBAT
+    if (gameState.phase && gameState.phase !== this.lastRenderedPhase) {
+      this.handlePhaseChange(gameState.phase, gameState, localPlayer);
+      this.lastRenderedPhase = gameState.phase;
+    }
+    if (gameState.phase === 'SHOP') {
+      this.updateShopTimer(gameState.phaseTimer);
+      this.updateShopTeamRoster(gameState.players || []);
+    }
+
+    // 1. Team Roster (pooled per player ID + dirty-checked to avoid 60 FPS DOM thrashing)
+    const players = gameState.players || [];
+    const idsKey = players.map((p, idx) => `${p.id !== undefined ? p.id : 'p'}_${idx}`).join(',');
+    if (idsKey !== this.lastTeamIdsKey) {
+      this.hudTeamList.innerHTML = '';
+      this.teamRowCache.clear();
+      this.lastTeamIdsKey = idsKey;
+      for (let i = 0; i < players.length; i++) {
+        const rowId = `${players[i].id !== undefined ? players[i].id : 'p'}_${i}`;
         const row = document.createElement('div');
         row.className = 'teammate-row';
-        const hpPercent = Math.max(0, (p.hp / p.maxHp) * 100);
-        const ultPct = Math.floor(Math.min(100, p.ultCharge || 0));
-        const ultReady = ultPct >= 100;
-        const ultBadge = `<span class="teammate-ult-badge ${ultReady ? 'ready' : ''}">${ultReady ? '⚡ READY' : ultPct + '%'}</span>`;
-        const maxArmor = p.maxArmor || 0;
-        const armor = Math.max(0, p.armor || 0);
-        const armorPercent = maxArmor > 0 ? Math.max(0, Math.min(100, (armor / maxArmor) * 100)) : 0;
-        const armorBarHtml = maxArmor > 0 ? `
-          <div class="teammate-armor-bar" title="Giáp: ${armor}/${maxArmor}">
-            <div class="teammate-armor-fill" style="width: ${armorPercent}%;"></div>
-          </div>
-        ` : '';
-
-        const statText = p.isDowned
-          ? '🚨 GỤC'
-          : (maxArmor > 0 ? `${p.hp} HP • ${armor} AP` : `${p.hp} HP`);
-
-        const maxMana = p.maxMana || 0;
-        const manaVal = Math.max(0, Math.floor(p.mana || 0));
-        const manaPct = maxMana > 0 ? Math.max(0, Math.min(100, (manaVal / maxMana) * 100)) : 0;
-        const manaBarHtml = maxMana > 0 ? `
-          <div class="teammate-mana-bar" title="Mana: ${manaVal}/${maxMana}">
-            <div class="teammate-mana-fill" style="width: ${manaPct}%;"></div>
-          </div>
-        ` : '';
-        const badgeHtml = maxMana > 0
-          ? `<span class="teammate-ult-badge">${manaVal} MP</span>`
-          : ultBadge;
-
-        row.innerHTML = `
-          <div style="display: flex; flex-direction: column; gap: 2px;">
-            <span style="font-weight: bold; font-size: 0.85rem;">${escapeHtml(p.name)} ${isMe ? '(Bạn)' : ''}</span>
-            <span style="font-size: 0.7rem; color: var(--text-muted);">${escapeHtml(p.character || 'HUMAN')}</span>
-          </div>
-          <div style="flex: 1; display: flex; flex-direction: column; gap: 3px;">
-            <div class="teammate-hp-bar">
-              <div class="teammate-hp-fill" style="width: ${hpPercent}%; background: ${p.isDowned ? 'var(--danger)' : 'var(--success)'};"></div>
-            </div>
-            ${armorBarHtml}
-            ${manaBarHtml}
-          </div>
-          <div style="display: flex; align-items: center; gap: 6px;">
-            <span style="font-family: monospace; font-size: 0.8rem;">${statText}</span>
-            ${badgeHtml}
-          </div>
-        `;
         this.hudTeamList.appendChild(row);
-      });
+        this.teamRowCache.set(rowId, { row, key: '' });
+      }
+    }
+
+    for (let i = 0; i < players.length; i++) {
+      const p = players[i];
+      const rowId = `${p.id !== undefined ? p.id : 'p'}_${i}`;
+      const isMe = p.id === localPlayerId;
+      const hpPercent = Math.max(0, (p.hp / p.maxHp) * 100);
+      const ultPct = Math.floor(Math.min(100, p.ultCharge || 0));
+      const ultReady = ultPct >= 100;
+      const maxArmor = p.maxArmor || 0;
+      const armor = Math.max(0, p.armor || 0);
+      const armorPercent = maxArmor > 0 ? Math.max(0, Math.min(100, (armor / maxArmor) * 100)) : 0;
+      const maxMana = p.maxMana || 0;
+      const manaVal = Math.max(0, Math.floor(p.mana || 0));
+      const manaPct = maxMana > 0 ? Math.max(0, Math.min(100, (manaVal / maxMana) * 100)) : 0;
+
+      const rowKey = `${p.name}|${p.character || 'HUMAN'}|${isMe ? 1 : 0}|${p.hp}/${p.maxHp}|${armor}/${maxArmor}|${manaVal}/${maxMana}|${ultPct}|${p.isDowned ? 1 : 0}`;
+      const cached = this.teamRowCache.get(rowId);
+      if (!cached || cached.key === rowKey) continue;
+      cached.key = rowKey;
+
+      const ultBadge = `<span class="teammate-ult-badge ${ultReady ? 'ready' : ''}">${ultReady ? '⚡ READY' : ultPct + '%'}</span>`;
+      const armorBarHtml = maxArmor > 0 ? `
+        <div class="teammate-armor-bar" title="Giáp: ${armor}/${maxArmor}">
+          <div class="teammate-armor-fill" style="width: ${armorPercent}%;"></div>
+        </div>
+      ` : '';
+      const statText = p.isDowned
+        ? '🚨 GỤC'
+        : (maxArmor > 0 ? `${p.hp} HP • ${armor} AP` : `${p.hp} HP`);
+      const manaBarHtml = maxMana > 0 ? `
+        <div class="teammate-mana-bar" title="Mana: ${manaVal}/${maxMana}">
+          <div class="teammate-mana-fill" style="width: ${manaPct}%;"></div>
+        </div>
+      ` : '';
+      const badgeHtml = maxMana > 0
+        ? `<span class="teammate-ult-badge">${manaVal} MP</span>`
+        : ultBadge;
+
+      cached.row.innerHTML = `
+        <div style="display: flex; flex-direction: column; gap: 2px;">
+          <span style="font-weight: bold; font-size: 0.85rem;">${escapeHtml(p.name)} ${isMe ? '(Bạn)' : ''}</span>
+          <span style="font-size: 0.7rem; color: var(--text-muted);">${escapeHtml(p.character || 'HUMAN')}</span>
+        </div>
+        <div style="flex: 1; display: flex; flex-direction: column; gap: 3px;">
+          <div class="teammate-hp-bar">
+            <div class="teammate-hp-fill" style="width: ${hpPercent}%; background: ${p.isDowned ? 'var(--danger)' : 'var(--success)'};"></div>
+          </div>
+          ${armorBarHtml}
+          ${manaBarHtml}
+        </div>
+        <div style="display: flex; align-items: center; gap: 6px;">
+          <span style="font-family: monospace; font-size: 0.8rem;">${statText}</span>
+          ${badgeHtml}
+        </div>
+      `;
     }
 
     // 2. Wave Announcement
-    if (gameState.state === 'INTERMISSION') {
+    if (gameState.phase === 'COUNTDOWN') {
+      this.hudWaveTitle.textContent = `WAVE ${gameState.wave}`;
+      this.hudWaveTitle.style.color = 'var(--accent)';
+      this.hudWaveSub.textContent = `Bắt đầu sau: ${Math.ceil(gameState.phaseTimer || 3)} giây`;
+    } else if (gameState.phase === 'SHOP') {
+      this.hudWaveTitle.textContent = 'CỬA HÀNG TIẾP TẾ';
+      this.hudWaveTitle.style.color = '#00e5ff';
+      this.hudWaveSub.textContent = `Thời gian mua sắm: ${Math.ceil(gameState.phaseTimer || 30)}s`;
+    } else if (gameState.state === 'INTERMISSION') {
       this.hudWaveTitle.textContent = 'CHUẨN BỊ ĐỢT TIẾP';
       this.hudWaveTitle.style.color = 'var(--accent)';
       this.hudWaveSub.textContent = `Bắt đầu sau: ${gameState.intermissionTimer} giây (Hãy đặt thêm Barricade!)`;
@@ -922,10 +1412,7 @@ class UIController {
         const currentMana = localPlayer.mana || 0;
 
         this.mageSkillDefinitions.forEach(s => {
-          const slotEl = document.getElementById('hud-weapon-' + s.id);
-          const ammoEl = document.getElementById('hud-ammo-' + s.id);
-          const cdEl = document.getElementById('hud-cd-' + s.id);
-          const cdText = document.getElementById('hud-cd-text-' + s.id);
+          const { slotEl, ammoEl, cdEl, cdText } = this.getHudSlotRefs(s.id);
           const sk = ms && ms.skills ? ms.skills[s.id] : null;
           const isUnlocked = Boolean((sk && sk.unlocked) || (playerMaxCombo >= s.unlockCombo) || s.key === 1);
           if (!slotEl) return;
@@ -975,10 +1462,7 @@ class UIController {
         const furyStacks = ws ? (ws.furyStacks || 0) : 0;
 
         this.warriorSkillDefinitions.forEach(s => {
-          const slotEl = document.getElementById('hud-weapon-' + s.id);
-          const ammoEl = document.getElementById('hud-ammo-' + s.id);
-          const cdEl = document.getElementById('hud-cd-' + s.id);
-          const cdText = document.getElementById('hud-cd-text-' + s.id);
+          const { slotEl, ammoEl, cdEl, cdText } = this.getHudSlotRefs(s.id);
           const sk = ws && ws.skills ? ws.skills[s.id] : null;
 
           const isUnlocked = Boolean(
@@ -1068,8 +1552,7 @@ class UIController {
         }
 
         this.weaponDefinitions.forEach(w => {
-          const slotEl = document.getElementById('hud-weapon-' + w.id);
-          const ammoEl = document.getElementById('hud-ammo-' + w.id);
+          const { slotEl, ammoEl } = this.getHudSlotRefs(w.id);
           const pw = localPlayer.weapons ? localPlayer.weapons[w.id] : null;
 
           const isUnlocked = Boolean(
@@ -1160,15 +1643,21 @@ class UIController {
     // 5. Game Over Modal
     if (gameState.state === 'GAMEOVER') {
       this.modalGameOver.classList.remove('hidden');
-      document.getElementById('go-wave-reached').textContent = `Wave ${gameState.wave}`;
+      const waveEl = this.goWaveReached || document.getElementById('go-wave-reached');
+      const scoreEl = this.goTotalScore || document.getElementById('go-total-score');
+      const comboEl = this.goBestCombo || document.getElementById('go-best-combo');
+      if (waveEl) waveEl.textContent = `Wave ${gameState.wave}`;
+      let totalScore = 0;
       let totalKills = 0;
       let bestCombo = 1;
-      gameState.players.forEach(p => {
-        totalKills += p.kills;
-        if (p.combo > bestCombo) bestCombo = p.combo;
+      (gameState.players || []).forEach(p => {
+        totalScore += (p.score || 0);
+        totalKills += (p.kills || 0);
+        const peakCombo = Math.max(p.maxCombo || 1, p.combo || 1);
+        if (peakCombo > bestCombo) bestCombo = peakCombo;
       });
-      document.getElementById('go-total-score').textContent = totalKills + ' Kills';
-      document.getElementById('go-best-combo').textContent = `x${bestCombo}`;
+      if (scoreEl) scoreEl.textContent = `${totalScore} (${totalKills} Kills)`;
+      if (comboEl) comboEl.textContent = `x${bestCombo}`;
     } else {
       this.modalGameOver.classList.add('hidden');
     }
@@ -1176,12 +1665,29 @@ class UIController {
 }
 
 function escapeHtml(str) {
-  if (!str) return '';
-  return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  if (str === null || str === undefined) return '';
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function sanitizeCssColor(color, fallback = '#00e5ff') {
+  if (typeof color !== 'string') return fallback;
+  const trimmed = color.trim();
+  return /^(#[0-9a-fA-F]{3,8}|var\(--[a-zA-Z0-9-]+\))$/.test(trimmed) ? trimmed : fallback;
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { UIController, MAGE_SKILL_DEFINITIONS, WARRIOR_SKILL_DEFINITIONS };
+  module.exports = {
+    UIController,
+    MAGE_SKILL_DEFINITIONS,
+    WARRIOR_SKILL_DEFINITIONS,
+    escapeHtml,
+    sanitizeCssColor
+  };
 }
 if (typeof window !== 'undefined') {
   window.UIController = UIController;

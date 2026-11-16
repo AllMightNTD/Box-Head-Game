@@ -492,6 +492,107 @@
     }
   });
 
+  // Upgrade System & Shop listeners
+  if (ui) {
+    ui.onShopBuy = (itemId) => {
+      socket.emit('shop:buy', { itemId });
+    };
+
+    ui.onShopReady = (ready) => {
+      socket.emit('shop:ready', { ready });
+    };
+
+    ui.onShopDonate = (amount) => {
+      socket.emit('shop:donate_team_fund', { amount });
+    };
+
+    ui.onShopTransfer = (targetPlayerId, amount) => {
+      socket.emit('shop:transfer_coins', { targetPlayerId, amount });
+    };
+
+    ui.onShopRequestCoins = () => {
+      socket.emit('shop:request_coins', {});
+    };
+  }
+
+  socket.on('shop:buy_result', (result) => {
+    const snd = typeof window !== 'undefined' ? window.soundManager : null;
+    if (result && result.ok) {
+      if (snd && typeof snd.playShopBuy === 'function') {
+        snd.playShopBuy(result.level);
+      }
+      if (ui && typeof ui.renderShopItems === 'function') {
+        ui.renderShopItems();
+      }
+    } else {
+      if (snd && typeof snd.playShopError === 'function') {
+        snd.playShopError();
+      }
+    }
+  });
+
+  socket.on('room:player_upgrade', () => {
+    if (ui && typeof ui.renderShopItems === 'function') {
+      ui.renderShopItems();
+    }
+  });
+
+  socket.on('room:team_fund_update', (payload) => {
+    if (ui) {
+      if (payload && payload.fund !== undefined) {
+        ui.teamFundCache = payload.fund;
+        if (ui.shopFundDisplay) {
+          ui.shopFundDisplay.textContent = payload.fund;
+        }
+      }
+      if (typeof ui.renderShopItems === 'function') {
+        ui.renderShopItems();
+      }
+    }
+  });
+
+  socket.on('room:coin_transferred', (payload) => {
+    const snd = typeof window !== 'undefined' ? window.soundManager : null;
+    if (snd && typeof snd.playCoin === 'function') {
+      snd.playCoin();
+    }
+    if (ui && typeof ui.renderShopItems === 'function') {
+      ui.renderShopItems();
+    }
+  });
+
+  socket.on('room:coin_requested', (payload) => {
+    if (payload && payload.playerName) {
+      console.log(`[Co-op] ${payload.playerName} đang cần hỗ trợ coin!`);
+    }
+  });
+
+  if (isBrowser) {
+    window.addEventListener('keydown', (e) => {
+      if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
+
+      // Shop Modal controls
+      if (ui && ui.modalShop && ui.modalShop.classList && !ui.modalShop.classList.contains('hidden')) {
+        if (e.key === '1') { ui.switchShopTab('common'); e.preventDefault(); }
+        else if (e.key === '2') { ui.switchShopTab('class'); e.preventDefault(); }
+        else if (e.key === '3') { ui.switchShopTab('ult'); e.preventDefault(); }
+        else if (e.key === '4') { ui.switchShopTab('team'); e.preventDefault(); }
+        else if (e.key === '5') { ui.switchShopTab('consumable'); e.preventDefault(); }
+        else if (e.key === 'Enter') { ui.triggerBuySelected(); e.preventDefault(); }
+        else if (e.code === 'Space') { ui.toggleReady(); e.preventDefault(); }
+        return;
+      }
+
+      // Result Modal controls
+      if (ui && ui.modalWaveResult && ui.modalWaveResult.classList && !ui.modalWaveResult.classList.contains('hidden')) {
+        if (e.code === 'Space' || e.key === 'Enter') {
+          ui.hideWaveResult();
+          e.preventDefault();
+        }
+      }
+    });
+  }
+
   function handleShootEvent(ev, rnd, snd, myId, listenerX) {
     if (snd) snd.playShoot(ev.weapon, ev.x, listenerX);
     if (rnd) rnd.addMuzzleFlash(ev.x, ev.y, ev.angle, ev.weapon);
@@ -655,6 +756,18 @@
       if (snd) snd.playGameOver();
       const sm = snd || (typeof window !== 'undefined' ? window.soundManager : null);
       if (sm && typeof sm.stopHorrorAmbience === 'function') sm.stopHorrorAmbience();
+    } else if (ev.type === 'COIN_DROP') {
+      if (snd && typeof snd.playCoin === 'function') snd.playCoin();
+      if (rnd && typeof rnd.addFloatingText === 'function') {
+        rnd.addFloatingText(`+${ev.amount || 3} 💰`, ev.x, ev.y - 24, '#ffd700', 20);
+      }
+    } else if (ev.type === 'WAVE_BONUS') {
+      if (ev.playerId === myId) {
+        if (snd && typeof snd.playCoin === 'function') snd.playCoin();
+        if (rnd && typeof rnd.addFloatingText === 'function') {
+          rnd.addFloatingText(`+${ev.bonus ? ev.bonus.total : 0} 💰 (THƯỞNG WAVE)`, listenerX, listenerY - 50, '#ffd700', 26);
+        }
+      }
     } else if (ev.type === 'PICKUP') {
       if (snd) {
         snd.playPickup();
